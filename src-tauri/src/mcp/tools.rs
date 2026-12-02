@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::text::{
-    compressed_note, details_content, error_note, feedback_content, quit_note, text, user_edit_note,
+    closed_note, compressed_note, details_content, error_note, feedback_content, quit_note, text,
+    user_edit_note,
 };
 use crate::document::{Document, WaitEnd, Waiter};
 use crate::feedback::FeedbackItem;
@@ -306,11 +307,7 @@ async fn wait_for_feedback(
     let items = match doc.wait_for_feedback_as(timeout, cancel, waiter).await {
         Ok(items) => items,
         Err(WaitEnd::Quit) => return only(quit_note(&path)),
-        Err(WaitEnd::Closed) => {
-            return only(format!(
-                "The user closed {path} in drawionotator. The review is finished — stop calling wait_for_feedback."
-            ));
-        }
+        Err(WaitEnd::Closed) => return only(closed_note(&path)),
         Err(WaitEnd::Superseded { by: None }) => {
             return only(
                 "A newer wait_for_feedback call for this diagram took over — ignore this result.".into(),
@@ -651,10 +648,44 @@ mod tests {
         while doc.feedback.listeners() == 0 {
             tokio::task::yield_now().await;
         }
-        session.shutdown();
+        session.shutdown(false);
         let text = result_text(&waiter.await.unwrap());
         assert!(
             text.contains("was quit") && text.contains("Call wait_for_feedback again"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_the_app_ends_the_review() {
+        let session = Session::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let file = sample_in(&dir, "x.drawio");
+        call(
+            &session,
+            Some("a"),
+            &json!({ "name": "open_diagram", "arguments": { "path": file } }),
+        )
+        .await;
+        let doc = session.documents()[0].clone();
+        let waiter = {
+            let (session, file) = (session.clone(), file.clone());
+            tokio::spawn(async move {
+                call(
+                    &session,
+                    Some("a"),
+                    &json!({ "name": "wait_for_feedback", "arguments": { "path": file } }),
+                )
+                .await
+            })
+        };
+        while doc.feedback.listeners() == 0 {
+            tokio::task::yield_now().await;
+        }
+        session.shutdown(true);
+        let text = result_text(&waiter.await.unwrap());
+        assert!(
+            text.contains("review is finished") && text.contains("open_diagram"),
             "{text}"
         );
     }

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::mcp::{self, Request};
+use crate::paths;
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a running tool call reports progress (when the client asked for
@@ -283,6 +284,11 @@ impl Bridge {
         if req.method != "tasks/get" {
             return mcp::response(req.id.clone(), Ok(json!({ "resultType": "complete" })));
         }
+        let note = if paths::closed_by_user(self.port) {
+            mcp::text::closed_note(&path)
+        } else {
+            mcp::text::quit_note(&path)
+        };
         let now = mcp::tasks::rfc3339(std::time::SystemTime::now());
         mcp::response(
             req.id.clone(),
@@ -295,7 +301,7 @@ impl Bridge {
                 "ttlMs": 0,
                 "result": {
                     "resultType": "complete",
-                    "content": [{ "type": "text", "text": mcp::text::quit_note(&path) }],
+                    "content": [{ "type": "text", "text": note }],
                     "isError": false
                 }
             })),
@@ -351,8 +357,28 @@ impl Bridge {
         }
     }
 
-    /// Forward a raw request to the viewer, launching it if necessary.
+    /// Forward a raw request to the viewer, launching it if necessary — unless
+    /// the user closed it: then only `open_diagram` starts it again.
     pub fn forward(&self, line: &str, id: Value) -> Value {
+        let msg = serde_json::from_str::<Value>(line).unwrap_or_default();
+        let reopens = msg.pointer("/params/name").and_then(Value::as_str) == Some("open_diagram");
+        let closed = || !reopens && paths::closed_by_user(self.port);
+        let closed_result = |id: Value| {
+            let path = msg
+                .pointer("/params/arguments/path")
+                .and_then(Value::as_str)
+                .unwrap_or("the diagram");
+            mcp::response(
+                id,
+                Ok(json!({
+                    "content": [{ "type": "text", "text": mcp::text::closed_note(path) }],
+                    "isError": false
+                })),
+            )
+        };
+        if closed() && !self.alive() {
+            return closed_result(id);
+        }
         let attempt = || {
             {
                 let _launching = self.launch.lock().unwrap();
@@ -363,6 +389,10 @@ impl Bridge {
         // The viewer may quit mid-call (update, restart). Calls that only read
         // are retried once against a freshly started viewer.
         let result = attempt().or_else(|e| {
+            if closed() {
+                // the user closed drawionotator while this call was running
+                return Ok(closed_result(id.clone()));
+            }
             if retry_safe(line) {
                 std::thread::sleep(Duration::from_millis(500));
                 attempt()
@@ -583,7 +613,7 @@ mod tests {
 
         // a second wait, then the viewer quits for good
         let id = call(2)["result"]["taskId"].as_str().unwrap().to_owned();
-        session.shutdown();
+        session.shutdown(false);
         server.abort();
         rt.shutdown_background();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -612,6 +642,44 @@ mod tests {
         assert_eq!(replies.len(), 2, "notifications get no reply");
         assert_eq!(replies[0]["id"], 1);
         assert!(replies[1]["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn a_viewer_closed_by_the_user_is_not_restarted_for_waiting_agents() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let marker = paths::closed_marker(port);
+        std::fs::write(&marker, b"").unwrap();
+        let bridge = Bridge::new(port);
+        for tool in ["wait_for_feedback", "get_comments", "reply", "viewer_status"] {
+            let line = json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": tool, "arguments": { "path": "/x/a.drawio" } }
+            })
+            .to_string();
+            // launching here would start the test binary: the call must be answered without it
+            let r = bridge.forward(&line, json!(5));
+            let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+            assert!(text.contains("The user closed /x/a.drawio"), "{tool}: {r}");
+            assert_eq!(r["result"]["isError"], false);
+        }
+        // a task whose viewer the user closed ends the loop too
+        bridge
+            .tasks
+            .lock()
+            .unwrap()
+            .insert("t1".into(), ("/x/a.drawio".into(), String::new()));
+        let get = Request::parse(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tasks/get", "params": { "taskId": "t1" }
+        }))
+        .unwrap();
+        let r = bridge.lost_task(&get, "t1");
+        let text = r["result"]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("review is finished"), "{text}");
+        std::fs::remove_file(marker).unwrap();
     }
 
     #[test]

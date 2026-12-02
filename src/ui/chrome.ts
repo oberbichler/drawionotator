@@ -7,6 +7,7 @@ export function renderTabs(
   state: State,
   onSelect: (id: number) => void,
   onClose: (id: number) => void,
+  onMenu: (id: number, x: number, y: number) => void,
 ): void {
   const tabs = byId("tabs");
   tabs.replaceChildren(
@@ -33,6 +34,11 @@ export function renderTabs(
         if (e.button === 1) onClose(d.id);
       });
       tab.addEventListener("click", () => onSelect(d.id));
+      tab.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        onSelect(d.id);
+        onMenu(d.id, e.clientX, e.clientY);
+      });
       return tab;
     }),
   );

@@ -458,6 +458,48 @@ test("groups: unique id, click selects the group then the shape, the agent sees 
   assert.equal((await sent(page)).cells[0].id, "orders");
 });
 
+test("right-click on a tab: copy path, reveal, open, close", async (page) => {
+  const menu = async () => {
+    await page.click(".tab", { button: "right" });
+    await page.waitForSelector(".menu");
+  };
+  await menu();
+  const labels = await page.locator(".menu .menu-item span").allTextContents();
+  for (const l of [
+    "Copy path",
+    "Copy file name",
+    "Copy prompt for the agent",
+    "Open in default app",
+    "Close all",
+  ]) {
+    assert.ok(labels.includes(l), `${l} in ${labels}`);
+  }
+  assert.ok(labels.some((l) => /^Reveal in|Open containing folder/.test(l)));
+  assert.ok(await page.isDisabled('.menu-item:has-text("Close others")'), "only one tab");
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async (t) => {
+      window.__copied = t;
+    };
+  });
+  await page.click('.menu-item:has-text("Copy path")');
+  await page.waitForSelector('.toast:has-text("Path copied")');
+  assert.match(await page.evaluate(() => window.__copied), /architecture\.drawio$/);
+  await page.evaluate(() => {
+    window.__copied = "";
+  });
+  await page.keyboard.press(`Alt+${mod}+KeyC`);
+  await page.waitForTimeout(100);
+  assert.match(await page.evaluate(() => window.__copied), /architecture\.drawio$/, "⌥⌘C copies the path");
+  await menu();
+  await page.click('.menu-item:has-text("Copy prompt for the agent")');
+  assert.match(await page.evaluate(() => window.__copied), /^Open .*architecture\.drawio in drawionotator$/);
+  await menu();
+  await page.click(".menu-item >> text=/^Reveal in|Open containing folder/");
+  await menu();
+  await page.click('.menu-item:has-text("Open in default app")');
+  assert.deepEqual(await page.evaluate(() => window.revealed), ["folder", "app"]);
+});
+
 test("edit style dialog and format panel style controls", async (page) => {
   await page.mouse.click(...Object.values(await at(page, "Kafka")));
   await page.keyboard.press(`${mod}+e`);

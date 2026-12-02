@@ -59,7 +59,9 @@ One tool palette on the left does both:
   in-place text editing, and a **format panel** (Style · Text · Arrange · Diagram) for the details.
 - **Groups** like in draw.io: `⌘G` groups the selection (`⇧`-click adds shapes), a click selects the group, a
   second click the shape inside; `⇧⌘U` ungroups. Comments on a group tell the agent what it contains.
-- Context menus and the page bar (add, rename, duplicate, move, delete).
+- Context menus and the page bar (add, rename, duplicate, move, delete). Right-click a tab to copy its path
+  (`⌥⌘C`), file name or a ready prompt for the agent, reveal it in Finder, open it in the default app (e.g.
+  draw.io desktop), or close it, the others, the ones to the right or all.
 
 | Keys                          | Action                                             |
 | ----------------------------- | -------------------------------------------------- |

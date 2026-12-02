@@ -282,9 +282,15 @@ impl Session {
     }
 
     /// Stop background work before exit.
-    pub fn shutdown(&self) {
+    /// drawionotator exits. Closed by the user, waiting agents learn that the
+    /// review is over; otherwise (update, signal) they wait again, which restarts it.
+    pub fn shutdown(&self, by_user: bool) {
         for doc in self.documents() {
-            doc.quit();
+            if by_user {
+                doc.close();
+            } else {
+                doc.quit();
+            }
         }
     }
 }

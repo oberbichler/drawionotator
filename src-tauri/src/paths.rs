@@ -74,6 +74,18 @@ pub fn check_kind(path: &Path) -> Result<(), String> {
 }
 
 /// Resolve CLI arguments relative to the current directory.
+/// Marker file: the user closed drawionotator (port `port`). While it exists the
+/// stdio bridge does not restart the app for a waiting agent; only
+/// `open_diagram` does. The app removes it when it starts.
+pub fn closed_marker(port: u16) -> PathBuf {
+    std::env::temp_dir().join(format!("drawionotator-{port}.closed"))
+}
+
+/// Did the user close drawionotator (see [`closed_marker`])?
+pub fn closed_by_user(port: u16) -> bool {
+    closed_marker(port).exists()
+}
+
 pub fn absolutize(raw: &str) -> String {
     std::fs::canonicalize(raw).map_or_else(|_| raw.to_owned(), |p| p.display().to_string())
 }

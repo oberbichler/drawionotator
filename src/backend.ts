@@ -58,6 +58,8 @@ export const backend = {
   getStatus: () => invoke<ServerStatus>("get_status"),
   submitFeedback: (doc: number, items: FeedbackPayload[]) => invoke<void>("submit_feedback", { doc, items }),
   setView: (doc: number, page: number) => invoke<void>("set_view", { doc, page }),
+  /** Show the file in Finder / Explorer (`folder`) or open it with its default app (`app`). */
+  revealDocument: (doc: number, how: "folder" | "app") => invoke<void>("reveal_document", { doc, how }),
 };
 
 /** In a plain browser (`npm run dev` without Tauri, see `demo.ts`) events are dispatched locally. */

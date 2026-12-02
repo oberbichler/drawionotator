@@ -29,6 +29,14 @@ pub fn quit_note(path: &str) -> String {
     )
 }
 
+/// Result of a wait that ended because the user closed the diagram or drawionotator.
+pub fn closed_note(path: &str) -> String {
+    format!(
+        "The user closed {path} in drawionotator. The review is finished — stop calling wait_for_feedback. If \
+         the user asks to continue later, call open_diagram again."
+    )
+}
+
 const REVIEW_PROMPT: &str = "\
 Open {FILE} in drawionotator (call `open_diagram` with its absolute path) and pair-design it with me: loop \
 `wait_for_feedback` → edit the .drawio XML → `reply` (summary + resolved_ids + changed cell ids) → \

@@ -64,6 +64,10 @@ export async function startDemo(): Promise<void> {
     },
     openDocument: async () => 1,
     closeDocument: async () => {},
+    revealDocument: async (_doc: number, how: "folder" | "app") => {
+      (window as unknown as { revealed: string[] }).revealed ??= [];
+      (window as unknown as { revealed: string[] }).revealed.push(how);
+    },
     setView: async (_doc: number, page: number) => {
       doc.currentPage = page;
     },

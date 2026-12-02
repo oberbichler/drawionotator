@@ -29,6 +29,7 @@ mod session;
 
 use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use session::Session;
@@ -103,6 +104,10 @@ fn run_viewer(port: u16, file: Option<String>) {
 
     let session = Session::new(port);
     let exit_session = session.clone();
+    // a fresh start: agents may restart the app again
+    let _ = std::fs::remove_file(paths::closed_marker(port));
+    let signalled = Arc::new(AtomicBool::new(false));
+    let exit_signalled = signalled.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -116,6 +121,7 @@ fn run_viewer(port: u16, file: Option<String>) {
             commands::submit_feedback,
             commands::set_view,
             commands::app_info,
+            commands::reveal_document,
         ])
         .setup(move |app| {
             session.set_sink(Arc::new(app.handle().clone()));
@@ -123,7 +129,7 @@ fn run_viewer(port: u16, file: Option<String>) {
                 Ok(listener) => serve(&session, listener)?,
                 Err(e) => session.set_server_error(format!("port {port} unavailable: {e}")),
             }
-            exit_on_signal(app.handle().clone(), session.clone());
+            exit_on_signal(app.handle().clone(), signalled);
             if let Some(file) = file {
                 let session = session.clone();
                 std::thread::spawn(move || {
@@ -150,7 +156,14 @@ fn run_viewer(port: u16, file: Option<String>) {
                 });
             }
         }
-        tauri::RunEvent::Exit => exit_session.shutdown(),
+        tauri::RunEvent::Exit => {
+            // closing the window or ⌘Q ends the review; a signal (update, logout) does not
+            let by_user = !exit_signalled.load(Ordering::SeqCst);
+            if by_user {
+                let _ = std::fs::write(paths::closed_marker(port), b"");
+            }
+            exit_session.shutdown(by_user);
+        }
         _ => {}
     });
 }
@@ -172,7 +185,7 @@ fn serve(session: &Arc<Session>, listener: TcpListener) -> std::io::Result<()> {
 
 /// Quit cleanly on SIGTERM/SIGINT/SIGHUP so waiting agents are told to come back.
 #[cfg(unix)]
-fn exit_on_signal(app: tauri::AppHandle, session: Arc<Session>) {
+fn exit_on_signal(app: tauri::AppHandle, signalled: Arc<AtomicBool>) {
     use tokio::signal::unix::{SignalKind, signal};
     tauri::async_runtime::spawn(async move {
         let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
@@ -187,13 +200,13 @@ fn exit_on_signal(app: tauri::AppHandle, session: Arc<Session>) {
             _ = int.recv() => {}
             _ = hup.recv() => {}
         }
-        session.shutdown();
+        signalled.store(true, Ordering::SeqCst);
         app.exit(0);
     });
 }
 
 #[cfg(not(unix))]
-fn exit_on_signal(_app: tauri::AppHandle, _session: Arc<Session>) {}
+fn exit_on_signal(_app: tauri::AppHandle, _signalled: Arc<AtomicBool>) {}
 
 /// Ask an already running instance to open `file`. Returns `true` on success.
 fn hand_over(port: u16, file: &str) -> bool {

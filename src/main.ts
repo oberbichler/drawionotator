@@ -44,8 +44,9 @@ import {
 } from "./ui/chrome";
 import { Composer } from "./ui/composer";
 import { choose, editStyleDialog, promptText } from "./ui/dialog";
-import { byId, isEditing, renderIcons } from "./ui/dom";
+import { basename, byId, isEditing, isMac, renderIcons } from "./ui/dom";
 import { FormatPanel } from "./ui/format";
+import { showMenu } from "./ui/menu";
 import { renderSidebar } from "./ui/sidebar";
 import { StyleBar } from "./ui/stylebar";
 import { renderToolbox, type ToolId } from "./ui/toolbox";
@@ -438,6 +439,7 @@ function render(): void {
     state,
     (id) => setActive(id),
     (id) => void closeDoc(id),
+    tabMenu,
   );
   renderAgentChip(doc?.status ?? null, state.server?.serverError ?? null);
   renderSidebar(doc, state.sidebar, focusComment);
@@ -511,8 +513,71 @@ async function settleEdits(id: number): Promise<boolean> {
   return choice === 1;
 }
 
-async function closeDoc(id: number): Promise<void> {
-  if (await settleEdits(id)) await backend.closeDocument(id);
+/** Close a tab (asks about unsaved edits). Returns whether it was closed. */
+async function closeDoc(id: number): Promise<boolean> {
+  if (!(await settleEdits(id))) return false;
+  await backend.closeDocument(id);
+  return true;
+}
+
+/** Close tabs one by one; stops when the user keeps one open. */
+async function closeDocs(ids: number[]): Promise<void> {
+  for (const id of ids) {
+    if (!(await closeDoc(id))) return;
+  }
+}
+
+function copyText(text: string, what: string): void {
+  clipboard.write(text).then(
+    () => toast(`${what} copied`),
+    (e) => toast(`Could not copy: ${e}`, "error"),
+  );
+}
+
+function copyPath(id: number | null): void {
+  const path = id === null ? null : state.docs.get(id)?.status.path;
+  if (path) copyText(path, "Path");
+}
+
+const isWindows = typeof navigator !== "undefined" && /Win/.test(navigator.platform);
+const MOD = isMac ? "⌘" : "Ctrl+";
+const ALT = isMac ? "⌥" : "Alt+";
+
+/** Right-click on a tab: the classic tab commands. */
+function tabMenu(id: number, x: number, y: number): void {
+  const path = state.docs.get(id)?.status.path;
+  if (!path) return;
+  const docs = [...state.docs.keys()];
+  const i = docs.indexOf(id);
+  const reveal = (how: "folder" | "app") =>
+    void backend.revealDocument(id, how).catch((e) => toast(String(e), "error"));
+  showMenu(x, y, [
+    { label: "Copy path", shortcut: `${ALT}${MOD}C`, action: () => copyPath(id) },
+    { label: "Copy file name", action: () => copyText(basename(path), "File name") },
+    {
+      label: "Copy prompt for the agent",
+      action: () => copyText(`Open ${path} in drawionotator`, "Prompt"),
+    },
+    "-",
+    {
+      label: isMac ? "Reveal in Finder" : isWindows ? "Reveal in File Explorer" : "Open containing folder",
+      action: () => reveal("folder"),
+    },
+    { label: "Open in default app", action: () => reveal("app") },
+    "-",
+    { label: "Close", shortcut: `${MOD}W`, action: () => void closeDoc(id) },
+    {
+      label: "Close others",
+      disabled: docs.length < 2,
+      action: () => void closeDocs(docs.filter((d) => d !== id)),
+    },
+    {
+      label: "Close tabs to the right",
+      disabled: i === docs.length - 1,
+      action: () => void closeDocs(docs.slice(i + 1)),
+    },
+    { label: "Close all", action: () => void closeDocs(docs) },
+  ]);
 }
 
 let lastActive: number | null = null;
@@ -675,7 +740,8 @@ window.addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase();
     const docs = [...state.docs.keys()];
     let used = true;
-    if (k === "o") void openDialog();
+    if (e.altKey && e.code === "KeyC") copyPath(state.active);
+    else if (k === "o") void openDialog();
     else if (k === "w" && state.active !== null) void closeDoc(state.active);
     else if (/^[1-9]$/.test(k) && docs[Number(k) - 1] !== undefined) setActive(docs[Number(k) - 1] as number);
     else if (k === "0") view?.fit();
