@@ -1,0 +1,43 @@
+{
+  "name": "drawionotator",
+  "private": true,
+  "version": "0.1.0",
+  "description": "draw.io viewer for pair-designing diagrams with AI coding agents via MCP",
+  "license": "ISC",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "postinstall": "node scripts/fetch-viewer.mjs",
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "tauri": "tauri",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write . && cargo fmt --manifest-path src-tauri/Cargo.toml",
+    "check": "npm run typecheck && npm run lint && npm test && npm run check:rust",
+    "check:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml && RUSTDOCFLAGS=\"-D warnings\" cargo doc --manifest-path src-tauri/Cargo.toml --no-deps --document-private-items",
+    "test:ui": "node tests/ui.mjs",
+    "demo:record": "node scripts/record-demo.mjs",
+    "coverage": "vitest run --coverage && COVERAGE=1 UI_BROWSERS=chromium node tests/ui.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "lucide": "^1.85.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "@tauri-apps/cli": "^2.13.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "jsdom": "^31.0.1",
+    "monocart-coverage-reports": "^2.13.2",
+    "playwright-core": "^1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

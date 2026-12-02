@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>drawionotator</title>
+    <!-- draw.io viewer (Apache-2.0), fetched by scripts/fetch-viewer.mjs; kept offline -->
+    <script>
+      window.STENCIL_PATH = "https://viewer.diagrams.net/stencils";
+      window.urlParams = window.urlParams || {};
+    </script>
+    <script src="/vendor/viewer-static.min.js"></script>
+  </head>
+  <body>
+    <header id="titlebar" data-tauri-drag-region>
+      <div id="tabs" data-tauri-drag-region></div>
+      <button id="btn-new-tab" class="icon-btn sm" title="Open diagram (⌘O)" aria-label="Open diagram">
+        <i data-icon="plus"></i>
+      </button>
+      <span class="spacer" data-tauri-drag-region></span>
+      <span id="save-state" class="save-state hidden" role="status"></span>
+      <button id="agent-chip" class="chip" aria-haspopup="dialog" aria-expanded="false">
+        <span class="chip-dot"></span><span class="chip-label">No agent</span>
+      </button>
+      <button id="btn-sidebar" class="icon-btn" title="Conversation (⌘\)" aria-label="Toggle conversation" aria-pressed="true">
+        <i data-icon="panel"></i>
+      </button>
+    </header>
+
+    <main>
+      <section id="stage">
+        <div id="views"></div>
+
+        <div id="problem" class="banner hidden" role="status">
+          <i data-icon="warning"></i>
+          <div>
+            <strong>The file has problems</strong> — showing the last valid version. The agent sees this too.
+            <pre id="problem-text"></pre>
+          </div>
+        </div>
+
+        <div id="conflict" class="banner warn hidden" role="alert">
+          <i data-icon="warning"></i>
+          <div>
+            <strong>The file changed on disk while you were editing</strong> — probably the agent.
+            <div class="banner-actions">
+              <button id="conflict-reload" class="btn sm">Discard mine, reload</button>
+              <button id="conflict-keep" class="btn sm primary">Keep my version</button>
+            </div>
+          </div>
+        </div>
+
+        <nav id="edit-toolbar" class="glass hidden" aria-label="Style"></nav>
+        <nav id="toolbox" class="glass hidden" aria-label="Drawing tools"></nav>
+
+        <div id="empty">
+          <div class="empty-card">
+            <div class="empty-icon"><i data-icon="diagram" data-size="30"></i></div>
+            <h1>Pair-design diagrams with your agent</h1>
+            <p>Drop a <code>.drawio</code> file here, open one, or tell your agent<br /><em>“open in drawionotator”</em>.</p>
+            <button id="btn-open" class="btn primary"><i data-icon="open"></i><span>Open diagram…</span><kbd>⌘O</kbd></button>
+            <button id="btn-connect" class="btn ghost"><i data-icon="plug"></i><span>Connect your agent</span></button>
+          </div>
+        </div>
+
+        <nav id="dock" class="glass">
+          <button id="zoom-out" class="icon-btn" title="Zoom out (⌘−)" aria-label="Zoom out"><i data-icon="minus"></i></button>
+          <button id="zoom-label" class="text-btn" title="Fit (⌘0)">100%</button>
+          <button id="zoom-in" class="icon-btn" title="Zoom in (⌘+)" aria-label="Zoom in"><i data-icon="plus"></i></button>
+        </nav>
+
+        <div id="pagebar" class="glass hidden" role="tablist"></div>
+
+        <div id="hint" class="glass hidden"></div>
+
+        <form id="composer" class="glass hidden" autocomplete="off">
+          <div class="composer-head">
+            <span id="composer-target" class="target"></span>
+            <div id="composer-actions" class="seg small" role="radiogroup"></div>
+          </div>
+          <img id="composer-shot" class="shot hidden" alt="" />
+          <textarea id="composer-text" rows="1" placeholder="Comment…"></textarea>
+          <div class="composer-foot">
+            <span class="keys"><kbd>↵</kbd> send <kbd>⇧↵</kbd> new line <kbd>⇥</kbd> action <kbd>esc</kbd> cancel</span>
+            <button type="submit" class="btn primary sm" aria-label="Send"><i data-icon="send"></i></button>
+          </div>
+        </form>
+
+        <div id="toasts" aria-live="polite"></div>
+      </section>
+
+      <aside id="sidebar">
+        <div class="side-head">
+          <div class="side-tabs" role="tablist">
+            <button data-side="format" role="tab">Format</button>
+            <button data-side="conversation" role="tab" class="active">Conversation <span id="side-count" class="count"></span></button>
+          </div>
+        </div>
+        <div id="format" class="hidden"></div>
+        <div id="thread"></div>
+        <div id="side-empty" class="side-empty">
+          Nothing to discuss yet.<br />
+          <kbd>C</kbd> comment on a shape · <kbd>⇧C</kbd> on an area<br />
+          <kbd>/</kbd> message to the agent
+        </div>
+      </aside>
+    </main>
+
+    <div id="connect" class="popover hidden" role="dialog" aria-label="Connect your agent">
+      <h3>Connect your agent</h3>
+      <p>Run once, then say <em>“open in drawionotator”</em> in the chat.</p>
+      <div id="connect-cmds"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

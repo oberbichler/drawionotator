@@ -1,0 +1,96 @@
+<mxfile host="drawionotator" agent="drawionotator example">
+  <diagram id="overview" name="Overview">
+    <mxGraphModel dx="1200" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1100" pageHeight="700" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="Webshop – System Overview" style="text;html=1;fontSize=22;fontStyle=1;align=left;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="user" value="Customer" style="shape=umlActor;verticalLabelPosition=bottom;verticalAlign=top;html=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="200" width="40" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="cdn" value="CDN" style="ellipse;shape=cloud;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="160" y="190" width="120" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="cluster" value="Kubernetes cluster" style="swimlane;whiteSpace=wrap;html=1;rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;startSize=28;" vertex="1" parent="1">
+          <mxGeometry x="340" y="90" width="460" height="400" as="geometry" />
+        </mxCell>
+        <mxCell id="gateway" value="API Gateway" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="cluster">
+          <mxGeometry x="30" y="110" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="orders" value="&lt;b&gt;Order Service&lt;/b&gt;&lt;br&gt;Java 21" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="cluster">
+          <mxGeometry x="270" y="60" width="140" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="catalog" value="&lt;b&gt;Catalog Service&lt;/b&gt;&lt;br&gt;Go" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="cluster">
+          <mxGeometry x="270" y="170" width="140" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="payments" value="Payments" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;dashed=1;" vertex="1" parent="cluster">
+          <mxGeometry x="270" y="290" width="140" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="db" value="PostgreSQL" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=12;fillColor=#e1d5e7;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="880" y="140" width="90" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="queue" value="Kafka" style="shape=mxgraph.basic.layered_rect;dx=6;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="880" y="330" width="100" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="e-user-cdn" value="HTTPS" style="endArrow=classic;html=1;" edge="1" parent="1" source="user" target="cdn">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-cdn-gw" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;" edge="1" parent="1" source="cdn" target="gateway">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gw-orders" value="REST" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;" edge="1" parent="cluster" source="gateway" target="orders">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gw-catalog" value="REST" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;" edge="1" parent="cluster" source="gateway" target="catalog">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-orders-db" value="JDBC" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;" edge="1" parent="1" source="orders" target="db">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-orders-queue" value="OrderPlaced" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;dashed=1;" edge="1" parent="1" source="orders" target="queue">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-queue-pay" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;dashed=1;" edge="1" parent="1" source="queue" target="payments">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="checkout" name="Checkout flow">
+    <mxGraphModel dx="1200" dy="800" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="900" pageHeight="500">
+      <root>
+        <mxCell id="c0" />
+        <mxCell id="c1" parent="c0" />
+        <mxCell id="start" value="" style="ellipse;fillColor=#000000;html=1;" vertex="1" parent="c1">
+          <mxGeometry x="40" y="120" width="30" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="cart" value="Review cart" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="c1">
+          <mxGeometry x="120" y="105" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="paid" value="Paid?" style="rhombus;whiteSpace=wrap;html=1;" vertex="1" parent="c1">
+          <mxGeometry x="300" y="95" width="80" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="confirm" value="Send confirmation" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="c1">
+          <mxGeometry x="440" y="105" width="140" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="retry" value="Retry payment" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="c1">
+          <mxGeometry x="280" y="250" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f1" style="endArrow=classic;html=1;" edge="1" parent="c1" source="start" target="cart">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f2" style="endArrow=classic;html=1;" edge="1" parent="c1" source="cart" target="paid">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f3" value="yes" style="endArrow=classic;html=1;" edge="1" parent="c1" source="paid" target="confirm">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f4" value="no" style="endArrow=classic;html=1;" edge="1" parent="c1" source="paid" target="retry">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

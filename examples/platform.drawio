@@ -1,0 +1,201 @@
+<mxfile host="drawionotator" agent="drawionotator example">
+  <diagram id="platform" name="Platform">
+    <mxGraphModel grid="1" gridSize="10" page="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="Shop Platform – Architecture" style="text;html=1;fontSize=22;fontStyle=1;align=left;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="10" width="500" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="web" value="Web Shop" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="110" width="130" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="mobile" value="Mobile App" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="210" width="130" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="partner" value="Partner API" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="310" width="130" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="cdn" value="CDN" style="ellipse;shape=cloud;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="220" y="100" width="130" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="lb" value="Load Balancer" style="shape=hexagon;perimeter=hexagonPerimeter2;whiteSpace=wrap;html=1;fixedSize=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="220" y="250" width="130" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="cluster" value="Kubernetes cluster" style="swimlane;whiteSpace=wrap;html=1;rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;startSize=28;" vertex="1" parent="1">
+          <mxGeometry x="420" y="70" width="600" height="520" as="geometry" />
+        </mxCell>
+        <mxCell id="gateway" value="API Gateway" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="cluster">
+          <mxGeometry x="30" y="240" width="130" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="auth" value="Auth Service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="cluster">
+          <mxGeometry x="230" y="50" width="150" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="catalog" value="Catalog Service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="cluster">
+          <mxGeometry x="230" y="130" width="150" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="cart" value="Cart Service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="cluster">
+          <mxGeometry x="230" y="210" width="150" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="orders" value="Order Service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="cluster">
+          <mxGeometry x="230" y="290" width="150" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="payments" value="Payment Service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="cluster">
+          <mxGeometry x="230" y="370" width="150" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="search" value="Search Service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="cluster">
+          <mxGeometry x="430" y="130" width="150" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="notify" value="Notification Service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="cluster">
+          <mxGeometry x="430" y="370" width="150" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="pg" value="PostgreSQL" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#e1d5e7;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="90" width="100" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="redis" value="Redis" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="230" width="100" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="es" value="Elasticsearch" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="360" width="100" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="kafka" value="Kafka" style="shape=mxgraph.basic.layered_rect;dx=6;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1090" y="500" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="stripe" value="Stripe (PSP)" style="ellipse;shape=cloud;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="640" y="640" width="130" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="mail" value="E-mail provider" style="ellipse;shape=cloud;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="840" y="640" width="130" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="e-web-cdn" value="HTTPS" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="web" target="cdn">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-cdn-lb" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="cdn" target="lb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-mobile-lb" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="mobile" target="lb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-partner-lb" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="partner" target="lb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-lb-gw" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="lb" target="gateway">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gw-auth" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="cluster" source="gateway" target="auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gw-catalog" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="cluster" source="gateway" target="catalog">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gw-cart" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="cluster" source="gateway" target="cart">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gw-orders" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="cluster" source="gateway" target="orders">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gw-payments" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="cluster" source="gateway" target="payments">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-catalog-search" value="index" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="cluster" source="catalog" target="search">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-catalog-pg" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="catalog" target="pg">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-orders-pg" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="orders" target="pg">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-cart-redis" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="cart" target="redis">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-search-es" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="search" target="es">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-orders-kafka" value="OrderPlaced" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;dashed=1;" edge="1" parent="1" source="orders" target="kafka">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-kafka-notify" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;dashed=1;" edge="1" parent="1" source="kafka" target="notify">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-payments-stripe" value="charge" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="payments" target="stripe">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-notify-mail" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="1" source="notify" target="mail">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="checkout" name="Checkout flow">
+    <mxGraphModel grid="1" gridSize="10" page="0">
+      <root>
+        <mxCell id="f0" />
+        <mxCell id="f1" parent="f0" />
+        <mxCell id="f-start" value="" style="ellipse;fillColor=#000000;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="40" y="140" width="30" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="f-cart" value="Review cart" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="110" y="125" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f-login" value="Signed in?" style="rhombus;whiteSpace=wrap;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="270" y="115" width="80" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="f-auth" value="Sign in" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="250" y="250" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f-stock" value="Reserve stock" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="400" y="125" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f-pay" value="Pay" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="f1">
+          <mxGeometry x="560" y="125" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f-paid" value="Paid?" style="rhombus;whiteSpace=wrap;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="720" y="115" width="80" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="f-confirm" value="Send confirmation" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="850" y="125" width="140" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f-retry" value="Retry payment" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="f1">
+          <mxGeometry x="700" y="260" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f-end" value="" style="ellipse;html=1;shape=endState;fillColor=#000000;" vertex="1" parent="f1">
+          <mxGeometry x="1040" y="140" width="30" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e0" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-start" target="f-cart">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e1" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-cart" target="f-login">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e2" value="yes" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-login" target="f-stock">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e3" value="no" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-login" target="f-auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e4" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-auth" target="f-stock">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e5" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-stock" target="f-pay">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e6" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-pay" target="f-paid">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e7" value="yes" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-paid" target="f-confirm">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e8" value="no" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-paid" target="f-retry">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e9" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-retry" target="f-pay">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f-e10" value="" style="endArrow=classic;html=1;edgeStyle=orthogonalEdgeStyle;rounded=0;" edge="1" parent="f1" source="f-confirm" target="f-end">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

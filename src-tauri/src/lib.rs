@@ -1,0 +1,237 @@
+//! `drawionotator` — a draw.io diagram viewer for pair-designing diagrams with
+//! AI coding agents over the Model Context Protocol.
+//!
+//! Module overview:
+//! - [`session`]: all open documents (tabs) and which agent works on which
+//! - [`document`]: one diagram — file watching, validation, feedback queue
+//! - [`diagram`]: parsing, validating and uncompressing `.drawio` files
+//! - [`feedback`]: comments and the queue handing them to the agent
+//! - [`mcp`]: MCP protocol (tools, prompts, rendering of feedback)
+//! - [`http`]: loopback HTTP server (MCP endpoint + REST API)
+//! - [`bridge`]: `--mcp` stdio transport that launches the viewer on demand
+//! - [`commands`]: Tauri commands for the UI
+
+#![doc(html_no_source)]
+// this crate is an application: its docs (`cargo doc --document-private-items`)
+// are for its developers and link the private modules
+#![allow(rustdoc::private_intra_doc_links)]
+
+mod bridge;
+mod commands;
+mod diagram;
+mod document;
+mod events;
+mod feedback;
+mod http;
+mod mcp;
+mod paths;
+mod session;
+
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::Duration;
+
+use session::Session;
+
+/// Port of the local HTTP server (override with `DRAWIONOTATOR_PORT`).
+pub const DEFAULT_PORT: u16 = 4757;
+
+const HELP: &str = "\
+drawionotator — draw.io viewer for pair-designing diagrams with AI agents
+
+USAGE:
+    drawionotator [FILE]   open the viewer (FILE: .drawio)
+    drawionotator --mcp    run as stdio MCP server (launches the viewer on demand)
+
+ENVIRONMENT:
+    DRAWIONOTATOR_PORT     HTTP port (default 4757)";
+
+/// Parsed command line.
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Viewer { file: Option<String> },
+    Mcp,
+    Help,
+    Version,
+}
+
+impl Cli {
+    fn parse(args: impl IntoIterator<Item = String>) -> Self {
+        let mut file = None;
+        for arg in args {
+            match arg.as_str() {
+                "--mcp" => return Self::Mcp,
+                "-h" | "--help" => return Self::Help,
+                "-V" | "--version" => return Self::Version,
+                // ignore unknown flags (e.g. macOS -psn_…)
+                a if a.starts_with('-') => {}
+                _ => file = file.or(Some(arg)),
+            }
+        }
+        Self::Viewer { file }
+    }
+}
+
+fn port() -> u16 {
+    std::env::var("DRAWIONOTATOR_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// Application entry point.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let port = port();
+    match Cli::parse(std::env::args().skip(1)) {
+        Cli::Help => println!("{HELP}"),
+        Cli::Version => println!("drawionotator {}", env!("CARGO_PKG_VERSION")),
+        Cli::Mcp => bridge::run(port),
+        Cli::Viewer { file } => run_viewer(port, file),
+    }
+}
+
+fn run_viewer(port: u16, file: Option<String>) {
+    let listener = TcpListener::bind(("127.0.0.1", port));
+    // Single instance: hand the file to the running viewer and quit.
+    if listener.is_err()
+        && let Some(file) = &file
+        && hand_over(port, file)
+    {
+        return;
+    }
+
+    let session = Session::new(port);
+    let exit_session = session.clone();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(session.clone())
+        .invoke_handler(tauri::generate_handler![
+            commands::open_document,
+            commands::close_document,
+            commands::read_diagram,
+            commands::save_diagram,
+            commands::get_status,
+            commands::submit_feedback,
+            commands::set_view,
+            commands::app_info,
+        ])
+        .setup(move |app| {
+            session.set_sink(Arc::new(app.handle().clone()));
+            match listener {
+                Ok(listener) => serve(&session, listener)?,
+                Err(e) => session.set_server_error(format!("port {port} unavailable: {e}")),
+            }
+            exit_on_signal(app.handle().clone(), session.clone());
+            if let Some(file) = file {
+                let session = session.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = session.open(&paths::absolutize(&file)) {
+                        eprintln!("drawionotator: {e}");
+                    }
+                });
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to build the Tauri application");
+
+    app.run(move |_, event| match event {
+        // "Open with…" / double click in Finder (macOS sends an Apple Event, not argv)
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        tauri::RunEvent::Opened { urls } => {
+            if let Some(path) = urls.into_iter().find_map(|u| u.to_file_path().ok()) {
+                let session = exit_session.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = session.open(&path.display().to_string()) {
+                        eprintln!("drawionotator: {e}");
+                    }
+                });
+            }
+        }
+        tauri::RunEvent::Exit => exit_session.shutdown(),
+        _ => {}
+    });
+}
+
+fn serve(session: &Arc<Session>, listener: TcpListener) -> std::io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let session = session.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => axum::serve(listener, http::router(session.clone())).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            session.set_server_error(e.to_string());
+        }
+    });
+    Ok(())
+}
+
+/// Quit cleanly on SIGTERM/SIGINT/SIGHUP so waiting agents are told to come back.
+#[cfg(unix)]
+fn exit_on_signal(app: tauri::AppHandle, session: Arc<Session>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+        session.shutdown();
+        app.exit(0);
+    });
+}
+
+#[cfg(not(unix))]
+fn exit_on_signal(_app: tauri::AppHandle, _session: Arc<Session>) {}
+
+/// Ask an already running instance to open `file`. Returns `true` on success.
+fn hand_over(port: u16, file: &str) -> bool {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(40)))
+        .build()
+        .into();
+    agent
+        .post(&format!("http://127.0.0.1:{port}/api/open"))
+        .send_json(serde_json::json!({ "path": paths::absolutize(file) }))
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::parse(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn parses_cli() {
+        assert_eq!(parse(&[]), Cli::Viewer { file: None });
+        assert_eq!(
+            parse(&["a.drawio"]),
+            Cli::Viewer {
+                file: Some("a.drawio".into())
+            }
+        );
+        assert_eq!(
+            parse(&["-psn_0_123", "a.drawio", "b.drawio"]),
+            Cli::Viewer {
+                file: Some("a.drawio".into())
+            }
+        );
+        assert_eq!(parse(&["--mcp"]), Cli::Mcp);
+        assert_eq!(parse(&["x", "--help"]), Cli::Help);
+        assert_eq!(parse(&["-V"]), Cli::Version);
+    }
+}
