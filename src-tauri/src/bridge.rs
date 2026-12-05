@@ -7,9 +7,11 @@
 //! launched for the first one. MCP task requests (`tasks/*`) go to a running
 //! viewer only: if it was quit, the bridge answers for the tasks it lost.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -18,6 +20,13 @@ use crate::mcp::{self, Request};
 use crate::paths;
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Timeouts for HTTP requests from the stdio bridge to the viewer.
+const FAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const FAST_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const NOTIFY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const NOTIFY_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default TTL for tracked MCP tasks in the bridge if the viewer did not specify `ttlMs`.
+const DEFAULT_TASK_TTL: Duration = Duration::from_mins(20);
 /// How often a running tool call reports progress (when the client asked for
 /// it): clients that reset their timeout on progress keep long waits alive.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
@@ -48,14 +57,14 @@ pub fn run(port: u16) {
                 let write = write.clone();
                 bridge.begin(&req.id);
                 std::thread::spawn(move || {
-                    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let stop = Arc::new(StopSignal::default());
                     let progress = req.params.pointer("/_meta/progressToken").cloned().map(|token| {
-                        let (done, write) = (done.clone(), write.clone());
-                        std::thread::spawn(move || keep_alive(&token, &done, PROGRESS_INTERVAL, write))
+                        let (stop, write) = (stop.clone(), write.clone());
+                        std::thread::spawn(move || keep_alive(&token, &stop, PROGRESS_INTERVAL, write))
                     });
                     let resp = bridge.forward(&line, req.id.clone());
                     bridge.track_task(&req, &resp);
-                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    stop.stop();
                     // no progress notification may follow the response
                     if let Some(progress) = progress {
                         let _ = progress.join();
@@ -83,29 +92,41 @@ pub fn run(port: u16) {
             }
         }
     }
+    bridge.shutdown();
 }
 
-/// Send `notifications/progress` for `token` until `done`.
-fn keep_alive(
-    token: &Value,
-    done: &std::sync::atomic::AtomicBool,
-    interval: Duration,
-    write: impl Fn(&Value),
-) {
+/// Condvar-backed stop signal so `keep_alive` wakes immediately when a tool call
+/// finishes instead of polling every 50 ms.
+#[derive(Debug, Default)]
+pub(crate) struct StopSignal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StopSignal {
+    pub(crate) fn stop(&self) {
+        *self.done.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let guard = self.done.lock().unwrap();
+        let (guard, _) = self.cv.wait_timeout_while(guard, timeout, |done| !*done).unwrap();
+        *guard
+    }
+}
+
+/// Send `notifications/progress` for `token` until `stop` is signalled.
+pub(crate) fn keep_alive(token: &Value, stop: &StopSignal, interval: Duration, write: impl Fn(&Value)) {
     let mut ticks = 0u64;
-    let mut next = std::time::Instant::now() + interval;
+    let mut next = Instant::now() + interval;
     loop {
-        // sleep in short steps so the thread ends soon after the call does;
-        // a deadline keeps oversleeping from adding up
-        loop {
-            if done.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            let left = next.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            std::thread::sleep(left.min(Duration::from_millis(50)));
+        let left = next.saturating_duration_since(Instant::now());
+        if stop.wait_timeout(left) {
+            return;
+        }
+        if Instant::now() < next {
+            continue;
         }
         next += interval;
         ticks += 1;
@@ -132,41 +153,110 @@ pub enum Route {
     Batch(Vec<Value>),
 }
 
+/// An MCP task tracked by the bridge so it can answer if the viewer quits or
+/// cancel it if the agent disconnects.
+#[derive(Debug, Clone)]
+struct TrackedTask {
+    path: String,
+    created_at: String,
+    expires_at: Instant,
+}
+
 #[derive(Debug)]
 pub struct Bridge {
     port: u16,
-    http: ureq::Agent,
+    /// Bounded timeout for fast calls (`tasks/*`, `viewer_status`, `reply`, `open_diagram`, `get_comments`).
+    http_fast: ureq::Agent,
+    /// No global timeout for blocking `wait_for_feedback` calls.
+    http_long: ureq::Agent,
+    /// Short timeout for best-effort notifications (`notifications/cancelled`, EOF cleanup).
+    http_notify: ureq::Agent,
     launch: Mutex<()>,
     /// Identifies this agent session towards the viewer (one bridge process per session).
     client_id: String,
-    /// Forwarded requests still running.
-    running: Mutex<std::collections::HashSet<String>>,
+    /// Forwarded requests still running: serialized id → original JSON id.
+    running: Mutex<HashMap<String, Value>>,
     /// Running request ids the client cancelled (their responses are dropped).
-    cancelled: Mutex<std::collections::HashSet<String>>,
+    cancelled: Mutex<HashSet<String>>,
     /// The agent's name from `initialize` (`clientInfo`), passed on so the viewer can show it.
     agent: Mutex<Option<String>>,
-    /// MCP tasks the viewer created for this client: task id → (document path,
-    /// `createdAt`), to answer for them if the viewer quits.
-    tasks: Mutex<std::collections::HashMap<String, (String, String)>>,
+    /// MCP tasks the viewer created for this client, to answer if the viewer quits
+    /// or cancel when stdin closes.
+    tasks: Mutex<HashMap<String, TrackedTask>>,
 }
 
 impl Bridge {
     pub fn new(port: u16) -> Self {
-        // no global timeout: wait_for_feedback legitimately blocks for minutes
-        let http = ureq::Agent::config_builder()
+        Self::with_timeouts(port, FAST_CALL_TIMEOUT, NOTIFY_CALL_TIMEOUT)
+    }
+
+    pub(crate) fn with_timeouts(port: u16, fast_timeout: Duration, notify_timeout: Duration) -> Self {
+        let http_fast = ureq::Agent::config_builder()
+            .timeout_connect(Some(FAST_CONNECT_TIMEOUT.min(fast_timeout)))
+            .timeout_global(Some(fast_timeout))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        // no global timeout: blocking wait_for_feedback legitimately blocks for minutes
+        let http_long = ureq::Agent::config_builder()
+            .timeout_connect(Some(FAST_CONNECT_TIMEOUT))
             .timeout_global(None)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let http_notify = ureq::Agent::config_builder()
+            .timeout_connect(Some(NOTIFY_CONNECT_TIMEOUT.min(notify_timeout)))
+            .timeout_global(Some(notify_timeout))
             .http_status_as_error(false)
             .build()
             .into();
         Self {
             port,
-            http,
+            http_fast,
+            http_long,
+            http_notify,
             launch: Mutex::new(()),
             client_id: uuid::Uuid::new_v4().to_string(),
             running: Mutex::default(),
             cancelled: Mutex::default(),
             agent: Mutex::default(),
             tasks: Mutex::default(),
+        }
+    }
+
+    /// Cancel all in-flight calls and tracked tasks when stdin closes (agent exited/crashed),
+    /// so no orphaned waiters remain in the viewer.
+    pub(crate) fn shutdown(&self) {
+        let running: Vec<Value> = self.running.lock().unwrap().drain().map(|(_, id)| id).collect();
+        let tasks: Vec<String> = self.tasks.lock().unwrap().drain().map(|(id, _)| id).collect();
+        if (running.is_empty() && tasks.is_empty()) || !self.alive() {
+            return;
+        }
+        for id in running {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": id, "reason": "client disconnected" }
+            })
+            .to_string();
+            let _ = self.post_with(&self.http_notify, &msg);
+        }
+        for (i, task_id) in tasks.into_iter().enumerate() {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": format!("eof-cancel-{i}"),
+                "method": "tasks/cancel",
+                "params": {
+                    "taskId": task_id,
+                    "_meta": {
+                        mcp::tasks::META_CAPABILITIES: {
+                            "extensions": { mcp::tasks::EXTENSION: {} }
+                        }
+                    }
+                }
+            })
+            .to_string();
+            let _ = self.post_with(&self.http_notify, &msg);
         }
     }
 
@@ -239,10 +329,21 @@ impl Bridge {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.tasks
-            .lock()
-            .unwrap()
-            .insert(field("/result/taskId"), (path, field("/result/createdAt")));
+        let ttl = resp
+            .pointer("/result/ttlMs")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_TASK_TTL, Duration::from_millis);
+        let now = Instant::now();
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|_, t| t.expires_at > now);
+        tasks.insert(
+            field("/result/taskId"),
+            TrackedTask {
+                path,
+                created_at: field("/result/createdAt"),
+                expires_at: now + ttl,
+            },
+        );
     }
 
     /// Pass a `tasks/*` request to a running viewer. Never launches it: a
@@ -252,8 +353,7 @@ impl Bridge {
             return mcp::tasks::missing_capability(req.id.clone());
         }
         let id = mcp::tasks::task_id(&req.params).unwrap_or_default();
-        if self.alive()
-            && let Ok(resp) = self.post(line)
+        if let Ok(resp) = self.post(&self.http_fast, line)
             && resp.pointer("/error/code").and_then(Value::as_i64) != Some(mcp::code::INVALID_PARAMS)
         {
             let finished = req.method == "tasks/cancel"
@@ -272,7 +372,18 @@ impl Bridge {
     /// Answer for a task whose viewer is gone: the wait ended like any wait
     /// interrupted by quitting, so the agent calls `wait_for_feedback` again.
     fn lost_task(&self, req: &Request, id: &str) -> Value {
-        let Some((path, created)) = self.tasks.lock().unwrap().remove(id) else {
+        let now = Instant::now();
+        let tracked = {
+            let mut tasks = self.tasks.lock().unwrap();
+            tasks.retain(|_, t| t.expires_at > now);
+            tasks.remove(id)
+        };
+        let Some(TrackedTask {
+            path,
+            created_at: created,
+            ..
+        }) = tracked
+        else {
             return mcp::response(
                 req.id.clone(),
                 Err((
@@ -310,19 +421,21 @@ impl Bridge {
 
     /// A forwarded request starts.
     fn begin(&self, id: &Value) {
-        self.running.lock().unwrap().insert(id.to_string());
+        self.running.lock().unwrap().insert(id.to_string(), id.clone());
     }
 
     /// A forwarded request ended; returns whether the client cancelled it.
     fn finish(&self, id: &Value) -> bool {
-        self.running.lock().unwrap().remove(&id.to_string());
-        self.cancelled.lock().unwrap().remove(&id.to_string())
+        let key = id.to_string();
+        self.running.lock().unwrap().remove(&key);
+        self.cancelled.lock().unwrap().remove(&key)
     }
 
     /// Remember a cancel for a running request (others have nothing to drop).
     fn mark_cancelled(&self, id: &Value) {
-        if self.running.lock().unwrap().contains(&id.to_string()) {
-            self.cancelled.lock().unwrap().insert(id.to_string());
+        let key = id.to_string();
+        if self.running.lock().unwrap().contains_key(&key) {
+            self.cancelled.lock().unwrap().insert(key);
         }
     }
 
@@ -335,12 +448,18 @@ impl Bridge {
             match Self::route(&line) {
                 Route::Done(reply) => replies.extend(reply),
                 Route::Forward(req) => {
+                    self.begin(&req.id);
                     let resp = self.forward(&line, req.id.clone());
                     self.track_task(&req, &resp);
-                    replies.push(resp);
+                    if !self.finish(&req.id) {
+                        replies.push(resp);
+                    }
                 }
                 Route::Task(req) => replies.push(self.task_request(&line, &req)),
-                Route::Cancel(_) => self.notify_viewer(&line),
+                Route::Cancel(id) => {
+                    self.mark_cancelled(&id);
+                    self.notify_viewer(&line);
+                }
                 Route::Batch(_) => replies.push(mcp::response(
                     Value::Null,
                     Err((mcp::code::INVALID_REQUEST, "nested batch".into())),
@@ -352,20 +471,27 @@ impl Bridge {
 
     /// Pass a notification on to a running viewer (never launches it).
     fn notify_viewer(&self, line: &str) {
-        if self.alive() {
-            let _ = self.post_raw(line);
-        }
+        let _ = self.post_with(&self.http_notify, line);
     }
 
     /// Forward a raw request to the viewer, launching it if necessary — unless
     /// the user closed it: then only `open_diagram` starts it again.
     pub fn forward(&self, line: &str, id: Value) -> Value {
         let msg = serde_json::from_str::<Value>(line).unwrap_or_default();
-        let reopens = msg.pointer("/params/name").and_then(Value::as_str) == Some("open_diagram");
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        let tool_name = params.get("name").and_then(Value::as_str);
+        let reopens = tool_name == Some("open_diagram");
+        let safe_to_retry = retry_safe_tool(tool_name);
+        let is_blocking_wait = tool_name == Some("wait_for_feedback") && !mcp::tasks::declared(params);
+        let agent = if is_blocking_wait {
+            &self.http_long
+        } else {
+            &self.http_fast
+        };
         let closed = || !reopens && paths::closed_by_user(self.port);
         let closed_result = |id: Value| {
-            let path = msg
-                .pointer("/params/arguments/path")
+            let path = params
+                .pointer("/arguments/path")
                 .and_then(Value::as_str)
                 .unwrap_or("the diagram");
             mcp::response(
@@ -376,30 +502,37 @@ impl Bridge {
                 })),
             )
         };
-        if closed() && !self.alive() {
-            return closed_result(id);
-        }
-        let attempt = || {
-            {
-                let _launching = self.launch.lock().unwrap();
-                self.ensure_viewer()
+        // Fast path: post directly over the pooled HTTP/1.1 keep-alive connection.
+        // Only launch the viewer if nothing is listening on the port yet.
+        let result = match self.post(agent, line) {
+            Ok(resp) => Ok(resp),
+            Err(PostError::Unreachable(_)) => {
+                if closed() {
+                    Ok(closed_result(id.clone()))
+                } else {
+                    {
+                        let _launching = self.launch.lock().unwrap();
+                        self.ensure_viewer()
+                    }
+                    .and_then(|()| self.post(agent, line).map_err(PostError::into_message))
+                }
             }
-            .and_then(|()| self.post(line))
+            Err(PostError::Other(e)) => {
+                if closed() {
+                    // the user closed drawionotator while this call was running
+                    Ok(closed_result(id.clone()))
+                } else if safe_to_retry {
+                    std::thread::sleep(Duration::from_millis(500));
+                    {
+                        let _launching = self.launch.lock().unwrap();
+                        self.ensure_viewer()
+                    }
+                    .and_then(|()| self.post(agent, line).map_err(PostError::into_message))
+                } else {
+                    Err(e)
+                }
+            }
         };
-        // The viewer may quit mid-call (update, restart). Calls that only read
-        // are retried once against a freshly started viewer.
-        let result = attempt().or_else(|e| {
-            if closed() {
-                // the user closed drawionotator while this call was running
-                return Ok(closed_result(id.clone()));
-            }
-            if retry_safe(line) {
-                std::thread::sleep(Duration::from_millis(500));
-                attempt()
-            } else {
-                Err(e)
-            }
-        });
         result.unwrap_or_else(|e| {
             mcp::response(
                 id,
@@ -411,27 +544,40 @@ impl Bridge {
         })
     }
 
-    fn post(&self, body: &str) -> Result<Value, String> {
-        let mut resp = self.post_raw(body)?;
+    fn post(&self, agent: &ureq::Agent, body: &str) -> Result<Value, PostError> {
+        let mut resp = self.post_with(agent, body)?;
         if resp.status() != 200 {
-            return Err(format!("viewer answered HTTP {}", resp.status()));
+            return Err(PostError::Other(format!(
+                "viewer answered HTTP {}",
+                resp.status()
+            )));
         }
-        resp.body_mut().read_json::<Value>().map_err(|e| e.to_string())
+        resp.body_mut()
+            .read_json::<Value>()
+            .map_err(|e| PostError::Other(e.to_string()))
     }
 
-    fn post_raw(&self, body: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    fn post_with(
+        &self,
+        http: &ureq::Agent,
+        body: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>, PostError> {
         let url = format!("http://127.0.0.1:{}/mcp", self.port);
         // copy the name: a guard held across `send` would block every other
         // request while a wait_for_feedback is in flight
         let agent = self.agent.lock().unwrap().clone().unwrap_or_default();
-        self.http
-            .post(&url)
+        http.post(&url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header(crate::http::SESSION_HEADER, &self.client_id)
             .header(crate::http::AGENT_HEADER, &agent)
             .send(body)
-            .map_err(|e| e.to_string())
+            .map_err(|e| match &e {
+                ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    PostError::Unreachable(e.to_string())
+                }
+                _ => PostError::Other(e.to_string()),
+            })
     }
 
     fn alive(&self) -> bool {
@@ -440,16 +586,38 @@ impl Bridge {
     }
 
     fn ensure_viewer(&self) -> Result<(), String> {
+        self.ensure_viewer_with(launch_viewer)
+    }
+
+    pub(crate) fn ensure_viewer_with(
+        &self,
+        launcher: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.alive() {
             return Ok(());
         }
-        launch_viewer()?;
         let deadline = Instant::now() + LAUNCH_TIMEOUT;
+        // Serialise launches across independent `--mcp` bridge processes so two
+        // simultaneous starts do not spawn a second viewer instance.
+        let _lock = match acquire_launch_lock(self.port, deadline, || self.alive()) {
+            LockOutcome::Acquired(guard) => guard,
+            LockOutcome::ViewerReady => return Ok(()),
+            LockOutcome::TimedOut => {
+                return Err(format!(
+                    "viewer did not start within {} s",
+                    LAUNCH_TIMEOUT.as_secs()
+                ));
+            }
+        };
+        if self.alive() {
+            return Ok(());
+        }
+        launcher()?;
         while Instant::now() < deadline {
             if self.alive() {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(50));
         }
         Err(format!(
             "viewer did not start within {} s",
@@ -458,14 +626,83 @@ impl Bridge {
     }
 }
 
+enum LockOutcome {
+    Acquired(LaunchLockGuard),
+    ViewerReady,
+    TimedOut,
+}
+
+struct LaunchLockGuard(PathBuf);
+
+impl Drop for LaunchLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Atomically acquire the cross-process launch lock for `port`, waiting if another
+/// bridge is currently starting the viewer and removing stale lock files left by crashes.
+fn acquire_launch_lock(port: u16, deadline: Instant, is_alive: impl Fn() -> bool) -> LockOutcome {
+    let path = paths::launch_lock(port);
+    let stale_after = LAUNCH_TIMEOUT + Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return LockOutcome::Acquired(LaunchLockGuard(path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_alive() {
+                    return LockOutcome::ViewerReady;
+                }
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > stale_after);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return LockOutcome::TimedOut;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // If we cannot create a lock file in temp_dir, proceed without cross-process locking.
+            Err(_) => return LockOutcome::Acquired(LaunchLockGuard(PathBuf::new())),
+        }
+    }
+}
+
+enum PostError {
+    /// Nothing was listening (`ConnectionRefused`) — the request never reached the viewer.
+    Unreachable(String),
+    /// Connected and failed mid-call, timed out, or returned a non-200 response.
+    Other(String),
+}
+
+impl PostError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unreachable(s) | Self::Other(s) => s,
+        }
+    }
+}
+
+fn retry_safe_tool(name: Option<&str>) -> bool {
+    matches!(name, Some("wait_for_feedback" | "get_comments" | "viewer_status"))
+}
+
 /// Tool calls that can run twice without side effects.
+#[cfg(test)]
 fn retry_safe(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).is_ok_and(|msg| {
-        matches!(
-            msg.pointer("/params/name").and_then(Value::as_str),
-            Some("wait_for_feedback" | "get_comments" | "viewer_status")
-        )
-    })
+    serde_json::from_str::<Value>(line)
+        .is_ok_and(|msg| retry_safe_tool(msg.pointer("/params/name").and_then(Value::as_str)))
 }
 
 /// Start the GUI. Inside a macOS bundle `LaunchServices` is used so the app
@@ -667,11 +904,14 @@ mod tests {
             assert_eq!(r["result"]["isError"], false);
         }
         // a task whose viewer the user closed ends the loop too
-        bridge
-            .tasks
-            .lock()
-            .unwrap()
-            .insert("t1".into(), ("/x/a.drawio".into(), String::new()));
+        bridge.tasks.lock().unwrap().insert(
+            "t1".into(),
+            TrackedTask {
+                path: "/x/a.drawio".into(),
+                created_at: String::new(),
+                expires_at: Instant::now() + DEFAULT_TASK_TTL,
+            },
+        );
         let get = Request::parse(&json!({
             "jsonrpc": "2.0", "id": 6, "method": "tasks/get", "params": { "taskId": "t1" }
         }))
@@ -706,12 +946,12 @@ mod tests {
 
     #[test]
     fn reports_progress_until_the_call_ends() {
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(StopSignal::default());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let worker = {
-            let (done, sent) = (done.clone(), sent.clone());
+            let (stop, sent) = (stop.clone(), sent.clone());
             std::thread::spawn(move || {
-                keep_alive(&json!("tok"), &done, Duration::from_millis(300), |v: &Value| {
+                keep_alive(&json!("tok"), &stop, Duration::from_millis(300), |v: &Value| {
                     sent.lock().unwrap().push(v.clone());
                 });
             })
@@ -725,7 +965,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no progress notification");
             std::thread::sleep(Duration::from_millis(10));
         }
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.stop();
         worker.join().unwrap();
         let first = sent.lock().unwrap().clone();
         assert_eq!(first[0]["method"], "notifications/progress");
@@ -819,5 +1059,183 @@ mod tests {
             Some("GitHub Copilot CLI"),
             "the viewer learns the agent's name"
         );
+    }
+
+    /// S1: Closing stdin (`Bridge::shutdown`) cancels running waits and active MCP tasks in the viewer.
+    #[test]
+    fn shutdown_cancels_running_calls_and_tasks_in_viewer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let session = Session::new(port);
+        rt.spawn({
+            let session = session.clone();
+            async move { axum::serve(listener, crate::http::router(session)).await }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = crate::session::sample_in(&dir, "a.drawio");
+        let path_b = crate::session::sample_in(&dir, "b.drawio");
+        session.open(&path_a).unwrap();
+        session.open(&path_b).unwrap();
+        let doc_a = session.documents()[0].clone();
+        let doc_b = session.documents()[1].clone();
+
+        let bridge = Arc::new(Bridge::new(port));
+        // 1. Start a blocking wait_for_feedback on doc_a
+        bridge.begin(&json!(42));
+        let wait_a = format!(
+            r#"{{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{{"name":"wait_for_feedback","arguments":{{"path":{path_a:?}}}}}}}"#
+        );
+        let waiter = std::thread::spawn({
+            let bridge = bridge.clone();
+            move || bridge.forward(&wait_a, json!(42))
+        });
+        // 2. Start a task-based wait_for_feedback on doc_b
+        let wait_b = format!(
+            r#"{{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{{"name":"wait_for_feedback","arguments":{{"path":{path_b:?}}},{TASKS_META}}}}}"#
+        );
+        let Route::Forward(req_b) = Bridge::route(&wait_b) else {
+            panic!()
+        };
+        let resp_b = bridge.forward(&wait_b, json!(43));
+        bridge.track_task(&req_b, &resp_b);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (doc_a.feedback.listeners() == 0 || doc_b.feedback.listeners() == 0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(doc_a.feedback.listeners(), 1);
+        assert_eq!(doc_b.feedback.listeners(), 1);
+
+        // Simulate stdin EOF
+        bridge.shutdown();
+        let resp = waiter.join().unwrap();
+        assert_eq!(resp["result"]["content"][0]["text"], "Cancelled.");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (doc_a.feedback.listeners() > 0 || doc_b.feedback.listeners() > 0) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(doc_a.feedback.listeners(), 0);
+        assert_eq!(doc_b.feedback.listeners(), 0);
+        session.shutdown(false);
+        rt.shutdown_background();
+    }
+
+    /// S2: Fast tool calls and notifications abort cleanly on a hanging server instead of blocking forever.
+    #[test]
+    fn fast_calls_and_notifications_time_out_on_hanging_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Blackhole server: accepts TCP connections and never replies
+        let hold = Arc::new(Mutex::new(Vec::new()));
+        let hold_bg = hold.clone();
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                hold_bg.lock().unwrap().push(stream);
+            }
+        });
+
+        let bridge = Bridge::with_timeouts(port, Duration::from_millis(200), Duration::from_millis(150));
+        let status = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"viewer_status","arguments":{}}}"#;
+        let t0 = Instant::now();
+        let resp = bridge.forward(status, json!(1));
+        assert!(t0.elapsed() < Duration::from_secs(3), "must not hang");
+        assert_eq!(resp["result"]["isError"], true);
+
+        let t0 = Instant::now();
+        bridge.notify_viewer(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "notify must not hang");
+    }
+
+    /// S7: Two bridges launching the viewer concurrently invoke the launcher only once.
+    #[test]
+    fn concurrent_launches_only_spawn_viewer_once() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Reserve a free port, then drop it so the fake launcher can bind it
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let _ = std::fs::remove_file(paths::launch_lock(port));
+
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_holder = Arc::new(Mutex::new(None));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (launches, holder, barrier) = (launches.clone(), server_holder.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let b = Bridge::new(port);
+                    barrier.wait();
+                    b.ensure_viewer_with(|| {
+                        launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // Simulate slow viewer startup before binding port
+                        std::thread::sleep(Duration::from_millis(120));
+                        let listener =
+                            std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+                        *holder.lock().unwrap() = Some(listener);
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        assert_eq!(
+            launches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only one bridge should spawn the viewer"
+        );
+        assert!(!paths::launch_lock(port).exists(), "lock file cleaned up");
+        rt.shutdown_background();
+    }
+
+    /// S6: Graceful HTTP shutdown delivers `closed_note` to a waiting bridge before closing the server.
+    #[test]
+    fn graceful_shutdown_flushes_closed_note_to_waiting_bridge() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let session = Session::new(port);
+        let mut shutdown = session.shutdown_signal();
+        let server = rt.spawn({
+            let session = session.clone();
+            async move {
+                axum::serve(listener, crate::http::router(session))
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown.wait_for(|v| *v).await;
+                    })
+                    .await
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::session::sample_in(&dir, "a.drawio");
+        session.open(&path).unwrap();
+        let doc = session.documents()[0].clone();
+
+        let bridge = Arc::new(Bridge::new(port));
+        let wait = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"wait_for_feedback","arguments":{{"path":{path:?}}}}}}}"#
+        );
+        let waiter = std::thread::spawn({
+            let bridge = bridge.clone();
+            move || bridge.forward(&wait, json!(7))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while doc.feedback.listeners() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Shutdown cleanly: axum drains in-flight response before returning
+        session.shutdown(true);
+        rt.block_on(server).unwrap().unwrap();
+        let resp = waiter.join().unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("review is finished"), "got: {resp}");
     }
 }

@@ -231,16 +231,21 @@ fn start_task(session: &Arc<Session>, client: Option<&str>, params: &Value) -> V
                 r = &mut work => break r,
                 () = tokio::time::sleep(tasks::ABANDONED / 6) => {
                     if session.tasks.idle(&id).is_some_and(|idle| idle > tasks::ABANDONED) {
-                        cancel.notify_one();
+                        session.tasks.cancel(&id);
                     }
                 }
             }
         };
         result["resultType"] = "complete".into();
         let requeue = delivery.map(|(doc, items)| Box::new(move || doc.requeue(items)) as tasks::Requeue);
-        session.tasks.complete(&id, result, requeue);
-        tokio::time::sleep(tasks::UNFETCHED).await;
-        session.tasks.release_unfetched(&id);
+        if let Some(settled) = session.tasks.complete(&id, result, requeue) {
+            tokio::select! {
+                () = settled.notified() => {}
+                () = tokio::time::sleep(tasks::UNFETCHED) => {
+                    session.tasks.release_unfetched(&id);
+                }
+            }
+        }
     });
     created
 }
@@ -639,5 +644,76 @@ mod tests {
         }
         doc.submit(vec![crate::feedback::item("c1")]);
         assert!(text_of(&fresh.await.unwrap().unwrap()).contains("[c1]"));
+    }
+
+    /// Stress test: concurrent multi-agent task waits, submits, polls and cancels lose no comments.
+    #[tokio::test]
+    async fn concurrent_multi_agent_stress_preserves_all_comments() {
+        let s = Session::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut docs = Vec::new();
+        for i in 0..6 {
+            let p = crate::session::sample_in(&dir, &format!("d{i}.drawio"));
+            let (doc, _) = s.open(&p).unwrap();
+            docs.push((p, doc));
+        }
+        let mut handles = Vec::new();
+        for (idx, (path, doc)) in docs.into_iter().enumerate() {
+            let s = s.clone();
+            handles.push(tokio::spawn(async move {
+                let client = format!("agent-{idx}");
+                // Create a task, cancel it, then create a second task and deliver 3 comments
+                let wait = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": "wait_for_feedback", "arguments": { "path": path }, "_meta": meta(true) }
+                });
+                let first = handle(&s, Some(&client), &wait).await.unwrap();
+                let first_id = first["result"]["taskId"].as_str().unwrap().to_owned();
+                while doc.feedback.listeners() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                let cancel = json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tasks/cancel",
+                    "params": { "taskId": first_id, "_meta": meta(true) }
+                });
+                let _ = handle(&s, Some(&client), &cancel).await.unwrap();
+                while doc.feedback.listeners() > 0 {
+                    tokio::task::yield_now().await;
+                }
+
+                let second = handle(&s, Some(&client), &wait).await.unwrap();
+                let task_id = second["result"]["taskId"].as_str().unwrap().to_owned();
+                while doc.feedback.listeners() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                doc.submit(vec![
+                    crate::feedback::item(&format!("c{idx}-1")),
+                    crate::feedback::item(&format!("c{idx}-2")),
+                ]);
+                let get = json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tasks/get",
+                    "params": { "taskId": task_id, "_meta": meta(true) }
+                });
+                let done = loop {
+                    let r = handle(&s, Some(&client), &get).await.unwrap();
+                    if r["result"]["status"] != "working" {
+                        break r;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                };
+                assert_eq!(done["result"]["status"], "completed");
+                let text = done["result"]["result"]["content"].to_string();
+                assert!(text.contains(&format!("[c{idx}-1]")), "{text}");
+                assert!(text.contains(&format!("[c{idx}-2]")), "{text}");
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        for doc in s.documents() {
+            assert_eq!(doc.feedback.listeners(), 0);
+            assert_eq!(doc.feedback.len(), 0);
+        }
+        s.shutdown(false);
     }
 }

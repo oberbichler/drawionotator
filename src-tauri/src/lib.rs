@@ -16,6 +16,8 @@
 // are for its developers and link the private modules
 #![allow(rustdoc::private_intra_doc_links)]
 
+#[cfg(test)]
+mod bench;
 mod bridge;
 mod commands;
 mod diagram;
@@ -28,8 +30,8 @@ mod paths;
 mod session;
 
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use session::Session;
@@ -108,6 +110,8 @@ fn run_viewer(port: u16, file: Option<String>) {
     let _ = std::fs::remove_file(paths::closed_marker(port));
     let signalled = Arc::new(AtomicBool::new(false));
     let exit_signalled = signalled.clone();
+    let server_drained: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let exit_drained = server_drained.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -126,8 +130,12 @@ fn run_viewer(port: u16, file: Option<String>) {
         .setup(move |app| {
             session.set_sink(Arc::new(app.handle().clone()));
             match listener {
-                Ok(listener) => serve(&session, listener)?,
-                Err(e) => session.set_server_error(format!("port {port} unavailable: {e}")),
+                Ok(listener) => serve(&session, listener, server_drained)?,
+                Err(e) => {
+                    *server_drained.0.lock().unwrap() = true;
+                    server_drained.1.notify_all();
+                    session.set_server_error(format!("port {port} unavailable: {e}"));
+                }
             }
             exit_on_signal(app.handle().clone(), signalled);
             if let Some(file) = file {
@@ -163,22 +171,39 @@ fn run_viewer(port: u16, file: Option<String>) {
                 let _ = std::fs::write(paths::closed_marker(port), b"");
             }
             exit_session.shutdown(by_user);
+            // let the HTTP server flush the woken responses to waiting agents
+            let (lock, cv) = &*exit_drained;
+            let guard = lock.lock().unwrap();
+            let _ = cv.wait_timeout_while(guard, Duration::from_millis(250), |done| !*done);
         }
         _ => {}
     });
 }
 
-fn serve(session: &Arc<Session>, listener: TcpListener) -> std::io::Result<()> {
+fn serve(
+    session: &Arc<Session>,
+    listener: TcpListener,
+    drained: Arc<(Mutex<bool>, Condvar)>,
+) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     let session = session.clone();
+    let mut shutdown = session.shutdown_signal();
     tauri::async_runtime::spawn(async move {
         let result = match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => axum::serve(listener, http::router(session.clone())).await,
+            Ok(listener) => {
+                axum::serve(listener, http::router(session.clone()))
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown.wait_for(|v| *v).await;
+                    })
+                    .await
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = result {
             session.set_server_error(e.to_string());
         }
+        *drained.0.lock().unwrap() = true;
+        drained.1.notify_all();
     });
     Ok(())
 }

@@ -272,12 +272,16 @@ fn render_item(item: &FeedbackItem, detail: Detail, image_dir: &Path) -> (Vec<Va
 
     let mut blocks = Vec::new();
     if let Some(full_png) = item.image.as_deref() {
-        // keep the full-resolution screenshot on disk for clients without image support
-        if let Some(file) = save_png(full_png, &item.id, image_dir) {
+        // keep the full-resolution screenshot on disk for clients without image support;
+        // `Detail::Full` (`get_comments`) reuses the file already written on delivery
+        let overwrite = !full;
+        if let Some(file) = save_png(full_png, &item.id, image_dir, overwrite) {
             let _ = writeln!(s, "Screenshot file: {}", file.display());
         }
         let clean = item.clean.as_deref();
-        if let Some(file) = clean.and_then(|png| save_png(png, &format!("{}-clean", item.id), image_dir)) {
+        if let Some(file) =
+            clean.and_then(|png| save_png(png, &format!("{}-clean", item.id), image_dir, overwrite))
+        {
             let _ = writeln!(s, "Without the sketch: {}", file.display());
         }
         let shown = if full {
@@ -388,9 +392,12 @@ fn describe_cell(cell: &CellRef, full: bool) -> (String, bool) {
     (line, cut || more)
 }
 
-fn save_png(b64: &str, id: &str, dir: &Path) -> Option<std::path::PathBuf> {
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+fn save_png(b64: &str, id: &str, dir: &Path, overwrite: bool) -> Option<std::path::PathBuf> {
     let file = dir.join(format!("{}.png", sanitize(id)));
+    if !overwrite && file.is_file() {
+        return Some(file);
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
     if !dir.is_dir() {
         std::fs::create_dir_all(dir).ok()?;
     }

@@ -21,12 +21,12 @@ pub const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities"
 /// Suggested `tasks/get` interval: comments should reach the agent promptly.
 pub const POLL_INTERVAL_MS: u64 = 1000;
 /// How long a task can be fetched after its wait ended at the latest.
-const KEEP_FINISHED: Duration = Duration::from_secs(600);
+const KEEP_FINISHED: Duration = Duration::from_mins(10);
 /// A working task nobody polled for this long was abandoned (crashed client):
 /// its wait stops, so it cannot take the user's next comments.
 pub const ABANDONED: Duration = Duration::from_secs(30);
 /// Comments in a result nobody fetched within this time go back to the queue.
-pub const UNFETCHED: Duration = Duration::from_secs(60);
+pub const UNFETCHED: Duration = Duration::from_mins(1);
 
 /// Puts the comments of an undelivered result back (see `Document::requeue`).
 pub type Requeue = Box<dyn FnOnce() + Send>;
@@ -78,6 +78,9 @@ struct Entry {
     ttl: Duration,
     state: State,
     cancel: Arc<Notify>,
+    /// Notified when an undelivered result is fetched, cancelled or expired, so the
+    /// unfetched-requeue sleeper ends right away instead of idling for `UNFETCHED`.
+    settled: Arc<Notify>,
     /// Last `tasks/get` (or creation).
     polled: Instant,
     /// Set while a completed result with comments was not fetched yet.
@@ -106,16 +109,20 @@ impl Entry {
             "createdAt": rfc3339(self.created),
             "lastUpdatedAt": rfc3339(self.updated),
             "ttlMs": u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX),
-            "pollIntervalMs": POLL_INTERVAL_MS,
         });
-        let (status, result) = match &self.state {
-            State::Working => ("working", None),
-            State::Completed(result) => ("completed", Some(result.clone())),
-            State::Cancelled => ("cancelled", None),
-        };
-        v["status"] = status.into();
-        if let Some(result) = result {
-            v["result"] = result;
+        match &self.state {
+            State::Working => {
+                v["status"] = "working".into();
+                v["statusMessage"] = "Waiting for user feedback".into();
+                v["pollIntervalMs"] = POLL_INTERVAL_MS.into();
+            }
+            State::Completed(result) => {
+                v["status"] = "completed".into();
+                v["result"] = result.clone();
+            }
+            State::Cancelled => {
+                v["status"] = "cancelled".into();
+            }
         }
         v
     }
@@ -139,6 +146,7 @@ impl Tasks {
             ttl: work + KEEP_FINISHED,
             state: State::Working,
             cancel: Arc::new(Notify::new()),
+            settled: Arc::new(Notify::new()),
             polled: Instant::now(),
             undelivered: None,
         };
@@ -159,7 +167,10 @@ impl Tasks {
         let mut requeues = Vec::new();
         map.retain(|_, e| {
             if e.expired(now) {
-                requeues.extend(e.undelivered.take());
+                if let Some(req) = e.undelivered.take() {
+                    e.settled.notify_one();
+                    requeues.push(req);
+                }
                 false
             } else {
                 true
@@ -170,20 +181,24 @@ impl Tasks {
 
     /// Store the result of a finished task. `requeue` puts its comments back
     /// should the result never be fetched (or the task was cancelled meanwhile).
-    pub fn complete(&self, id: &str, result: Value, requeue: Option<Requeue>) {
-        let unused = {
+    /// Returns a signal notified once the undelivered result is fetched or dropped
+    /// (`None` if there were no comments to guard).
+    pub fn complete(&self, id: &str, result: Value, requeue: Option<Requeue>) -> Option<Arc<Notify>> {
+        let (unused, settled) = {
             let mut map = self.map.lock().unwrap();
             match map.get_mut(id) {
                 Some(e) if matches!(e.state, State::Working) => {
                     e.state = State::Completed(result);
                     e.updated = SystemTime::now();
+                    let settled = requeue.is_some().then(|| e.settled.clone());
                     e.undelivered = requeue;
-                    None
+                    (None, settled)
                 }
-                _ => requeue,
+                _ => (requeue, None),
             }
         };
         run(unused);
+        settled
     }
 
     /// `tasks/get` result, `None` for unknown or expired tasks. Fetching a
@@ -192,15 +207,25 @@ impl Tasks {
         let now = SystemTime::now();
         let (result, expired) = {
             let mut map = self.map.lock().unwrap();
-            let expired = Self::sweep(&mut map, now);
-            let result = map.get_mut(id).map(|e| {
-                e.polled = Instant::now();
-                if matches!(e.state, State::Completed(_)) {
-                    e.undelivered = None;
-                }
-                e.describe(id, "complete")
-            });
-            (result, expired)
+            if map.get(id).is_some_and(|e| e.expired(now)) {
+                let expired = map.remove(id).and_then(|mut e| {
+                    let req = e.undelivered.take();
+                    if req.is_some() {
+                        e.settled.notify_one();
+                    }
+                    req
+                });
+                (None, expired)
+            } else {
+                let result = map.get_mut(id).map(|e| {
+                    e.polled = Instant::now();
+                    if matches!(e.state, State::Completed(_)) && e.undelivered.take().is_some() {
+                        e.settled.notify_one();
+                    }
+                    e.describe(id, "complete")
+                });
+                (result, None)
+            }
         };
         run(expired);
         result
@@ -221,7 +246,11 @@ impl Tasks {
                 e.cancel.notify_one();
                 (Cancel::Cancelled, None)
             } else {
-                (Cancel::Finished, e.undelivered.take())
+                let req = e.undelivered.take();
+                if req.is_some() {
+                    e.settled.notify_one();
+                }
+                (Cancel::Finished, req)
             }
         };
         run(requeue);
@@ -235,14 +264,17 @@ impl Tasks {
         matches!(e.state, State::Working).then(|| e.polled.elapsed())
     }
 
-    /// Put the comments of a completed but unfetched result back in the queue.
+    /// Put the comments of a completed but unfetched result back in the queue
+    /// and expire the task so a late `tasks/get` cannot deliver them a second time.
     pub fn release_unfetched(&self, id: &str) {
-        let requeue = self
-            .map
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .and_then(|e| e.undelivered.take());
+        let requeue = {
+            let mut map = self.map.lock().unwrap();
+            let req = map.get_mut(id).and_then(|e| e.undelivered.take());
+            if req.is_some() {
+                map.remove(id);
+            }
+            req
+        };
         run(requeue);
     }
 
@@ -306,7 +338,7 @@ mod tests {
     #[test]
     fn task_lifecycle() {
         let tasks = Tasks::default();
-        let (id, _cancel, created) = tasks.create(Duration::from_secs(60));
+        let (id, _cancel, created) = tasks.create(Duration::from_mins(1));
         assert_eq!(created["resultType"], "task");
         assert_eq!(created["status"], "working");
         assert_eq!(created["ttlMs"], 660_000);
@@ -323,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_signals_the_work_and_wins_over_a_late_result() {
         let tasks = Tasks::default();
-        let (id, cancel, _) = tasks.create(Duration::from_secs(60));
+        let (id, cancel, _) = tasks.create(Duration::from_mins(1));
         assert_eq!(tasks.cancel(&id), Cancel::Cancelled);
         cancel.notified().await; // permit stored
         let requeued = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -355,7 +387,7 @@ mod tests {
     #[test]
     fn fetched_results_are_delivered_unfetched_ones_go_back() {
         let tasks = Tasks::default();
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (flag, requeue) = flagged();
         tasks.complete(&id, json!({}), Some(requeue));
         tasks.get(&id);
@@ -365,7 +397,7 @@ mod tests {
             "fetched: delivered"
         );
 
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (flag, requeue) = flagged();
         tasks.complete(&id, json!({}), Some(requeue));
         tasks.release_unfetched(&id);
@@ -373,12 +405,16 @@ mod tests {
             flag.load(std::sync::atomic::Ordering::SeqCst),
             "never fetched: back to the queue"
         );
+        assert!(
+            tasks.get(&id).is_none(),
+            "expired after requeue so comments cannot be delivered twice"
+        );
     }
 
     #[test]
     fn cancelling_a_finished_task_is_refused_but_saves_its_comments() {
         let tasks = Tasks::default();
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (flag, requeue) = flagged();
         tasks.complete(&id, json!({}), Some(requeue));
         assert_eq!(tasks.cancel(&id), Cancel::Finished);
@@ -389,9 +425,28 @@ mod tests {
     #[test]
     fn tracks_how_long_a_working_task_was_not_polled() {
         let tasks = Tasks::default();
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         assert!(tasks.idle(&id).unwrap() < Duration::from_secs(1));
         tasks.complete(&id, json!({}), None);
         assert_eq!(tasks.idle(&id), None);
+    }
+
+    /// S5: Fetching a completed task notifies `settled` immediately so no background sleeper lingers.
+    #[tokio::test]
+    async fn fetching_completed_task_signals_settled_immediately() {
+        let tasks = Tasks::default();
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
+        let (_, requeue) = flagged();
+        let settled = tasks
+            .complete(&id, json!({ "content": [] }), Some(requeue))
+            .unwrap();
+        assert!(tasks.get(&id).is_some());
+        tokio::time::timeout(Duration::from_millis(50), settled.notified())
+            .await
+            .expect("settled must be notified on fetch");
+
+        // Tasks without comments return `None` (no sleeper needed at all)
+        let (id2, _, _) = tasks.create(Duration::from_mins(1));
+        assert!(tasks.complete(&id2, json!({ "content": [] }), None).is_none());
     }
 }

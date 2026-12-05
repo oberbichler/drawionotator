@@ -5,14 +5,14 @@
 //! session: several chats can share one MCP connection (VS Code runs one
 //! server process for all its chats), so a session does not identify a document.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::document::{DocId, DocStatus, Document, Opened};
 use crate::events::{Emitter, EventSink, name};
@@ -20,6 +20,8 @@ use crate::paths;
 
 /// How long a cancel for a call that has not started yet is kept.
 const EARLY_CANCEL: std::time::Duration = std::time::Duration::from_secs(10);
+/// Maximum number of remembered agent session names (prevents unbounded growth).
+const MAX_AGENTS: usize = 256;
 
 /// Snapshot for the UI.
 #[derive(Debug, Clone, Serialize)]
@@ -35,7 +37,7 @@ pub struct Session {
     emitter: Arc<Emitter>,
     docs: Mutex<Vec<Arc<Document>>>,
     /// Agent session id → the agent's name (from MCP `clientInfo`), shown in the UI.
-    agents: Mutex<HashMap<String, String>>,
+    agents: Mutex<(HashMap<String, String>, VecDeque<String>)>,
     next_id: AtomicU64,
     port: u16,
     server_error: Mutex<Option<String>>,
@@ -47,6 +49,8 @@ pub struct Session {
     opening: Mutex<()>,
     /// MCP tasks (long waits the client polls).
     pub tasks: crate::mcp::tasks::Tasks,
+    /// Signalled on [`Self::shutdown`] so the HTTP server drains gracefully.
+    shutdown: watch::Sender<bool>,
     this: Weak<Session>,
 }
 
@@ -81,7 +85,7 @@ impl Session {
         Arc::new_cyclic(|this| Self {
             emitter: Arc::new(Emitter::default()),
             docs: Mutex::new(Vec::new()),
-            agents: Mutex::new(HashMap::new()),
+            agents: Mutex::new((HashMap::new(), VecDeque::new())),
             next_id: AtomicU64::new(1),
             port,
             server_error: Mutex::new(None),
@@ -89,8 +93,14 @@ impl Session {
             early_cancels: Mutex::default(),
             opening: Mutex::default(),
             tasks: crate::mcp::tasks::Tasks::default(),
+            shutdown: watch::channel(false).0,
             this: this.clone(),
         })
+    }
+
+    /// Receiver fired when [`Self::shutdown`] is called (used by axum graceful shutdown).
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// Connect the session to the UI.
@@ -200,15 +210,27 @@ impl Session {
         if name.is_empty() {
             return;
         }
-        let mut agents = self.agents.lock().unwrap();
-        if agents.get(client).map(String::as_str) != Some(name) {
-            agents.insert(client.to_owned(), name.chars().take(60).collect());
+        let (map, order) = &mut *self.agents.lock().unwrap();
+        let trimmed: String = name.chars().take(60).collect();
+        if map.get(client).map(String::as_str) == Some(trimmed.as_str()) {
+            return;
         }
+        if !map.contains_key(client) {
+            while map.len() >= MAX_AGENTS {
+                if let Some(oldest) = order.pop_front() {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            order.push_back(client.to_owned());
+        }
+        map.insert(client.to_owned(), trimmed);
     }
 
     /// Name of the agent behind session `client`, if it told us.
     pub fn agent_name(&self, client: Option<&str>) -> Option<String> {
-        client.and_then(|c| self.agents.lock().unwrap().get(c).cloned())
+        client.and_then(|c| self.agents.lock().unwrap().0.get(c).cloned())
     }
 
     /// Find the document an agent call refers to: the explicit `path`, or the
@@ -254,8 +276,14 @@ impl Session {
     pub fn begin_call(&self, client: Option<&str>, request_id: &serde_json::Value) -> CallGuard<'_> {
         let key = call_key(client, request_id);
         let cancel = Arc::new(Notify::new());
-        if self.early_cancels.lock().unwrap().remove(&key).is_some() {
-            cancel.notify_one();
+        {
+            let mut early = self.early_cancels.lock().unwrap();
+            if early.remove(&key).is_some() {
+                cancel.notify_one();
+            }
+            if !early.is_empty() {
+                early.retain(|_, at| at.elapsed() < EARLY_CANCEL);
+            }
         }
         self.inflight.lock().unwrap().insert(key.clone(), cancel.clone());
         CallGuard {
@@ -292,6 +320,7 @@ impl Session {
                 doc.quit();
             }
         }
+        let _ = self.shutdown.send(true);
     }
 }
 
@@ -393,6 +422,22 @@ mod tests {
         assert_eq!(s.agent_name(Some("x")), None);
         s.set_agent_name("x", "Claude Code");
         assert_eq!(s.agent_name(Some("x")).as_deref(), Some("Claude Code"));
+    }
+
+    /// S8: Agent map stays bounded when many transient sessions connect.
+    #[test]
+    fn agent_names_are_bounded() {
+        let s = Session::new(0);
+        for i in 0..(MAX_AGENTS + 50) {
+            s.set_agent_name(&format!("client-{i}"), "Agent");
+        }
+        assert!(s.agents.lock().unwrap().0.len() <= MAX_AGENTS);
+        assert_eq!(s.agent_name(Some("client-0")), None, "oldest evicted");
+        assert_eq!(
+            s.agent_name(Some(&format!("client-{}", MAX_AGENTS + 49)))
+                .as_deref(),
+            Some("Agent")
+        );
     }
 
     #[tokio::test]

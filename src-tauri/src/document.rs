@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
@@ -78,7 +78,7 @@ struct Inner {
     xml: String,
     /// Last content that parsed — what the viewer shows while the file is broken.
     good_xml: Option<String>,
-    diagram: Option<Diagram>,
+    diagram: Option<Arc<Diagram>>,
     error: Option<String>,
     current_page: u32,
 }
@@ -95,7 +95,19 @@ pub struct Waiter {
     pub name: Option<String>,
 }
 
-/// Removes a waiter when its wait ends (also if the call is dropped).
+/// Shared state for a document's single debounced file-reload worker thread.
+#[derive(Debug, Default)]
+struct ReloadState {
+    /// Next debounce deadline (`None` = idle).
+    pending_at: Option<Instant>,
+    /// Whether the single worker thread has been spawned.
+    worker_started: bool,
+    /// Set on [`Document::close`] so the worker exits cleanly.
+    stopped: bool,
+}
+
+/// Removes a waiter when its wait ends (also if the call is dropped) and emits
+/// one consistent status update after both `listeners` and `waiters` are updated.
 struct WaiterGuard<'a> {
     doc: &'a Document,
     token: u64,
@@ -104,6 +116,7 @@ struct WaiterGuard<'a> {
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.doc.waiters.lock().unwrap().retain(|(t, _)| *t != self.token);
+        self.doc.changed();
     }
 }
 
@@ -116,7 +129,8 @@ pub struct Document {
     emitter: Arc<Emitter>,
     on_change: OnChange,
     version: AtomicU64,
-    reload_generation: AtomicU64,
+    /// Single coalescing debouncer for filesystem events (avoids spawning a thread per event).
+    reload: Arc<(Mutex<ReloadState>, Condvar)>,
     /// Agents in `wait_for_feedback`, oldest first, with a token per wait.
     waiters: Mutex<Vec<(u64, Waiter)>>,
     /// The newest wait's agent: who superseded the older ones.
@@ -150,7 +164,7 @@ impl Document {
             emitter,
             on_change,
             version: AtomicU64::new(0),
-            reload_generation: AtomicU64::new(0),
+            reload: Arc::new((Mutex::new(ReloadState::default()), Condvar::new())),
             waiters: Mutex::default(),
             latest_waiter: Mutex::default(),
             next_wait: AtomicU64::new(0),
@@ -182,10 +196,10 @@ impl Document {
             current_page: inner.current_page,
             pages: inner
                 .diagram
-                .as_ref()
+                .as_deref()
                 .map(Diagram::page_names)
                 .unwrap_or_default(),
-            compressed: inner.diagram.as_ref().is_some_and(Diagram::compressed),
+            compressed: inner.diagram.as_deref().is_some_and(Diagram::compressed),
         }
     }
 
@@ -215,7 +229,7 @@ impl Document {
         Some((xml, self.version.load(Ordering::SeqCst)))
     }
 
-    pub fn diagram(&self) -> Option<Diagram> {
+    pub fn diagram(&self) -> Option<Arc<Diagram>> {
         self.inner.lock().unwrap().diagram.clone()
     }
 
@@ -234,8 +248,8 @@ impl Document {
     /// (Re)open the document from a canonical path.
     pub fn open(self: &Arc<Self>, path: &Path) -> Result<Opened, String> {
         let xml = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let first = diagram::parse(&xml);
-        if let Err(e) = &first {
+        let parsed = diagram::parse(&xml);
+        if let Err(e) = &parsed {
             // never opened before: there is nothing to show
             if self.xml().is_none() {
                 return Err(format!("{} cannot be opened: {e}", path.display()));
@@ -250,7 +264,7 @@ impl Document {
                 inner.current_page = 1;
             }
         }
-        self.load(xml);
+        self.load_parsed(xml, Some(parsed));
         let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
         self.emitter.emit(
             name::DIAGRAM_OPENED,
@@ -258,26 +272,41 @@ impl Document {
         );
         self.changed();
         let inner = self.inner.lock().unwrap();
-        let d = inner.diagram.clone().unwrap_or_default();
+        let (pages, cells, compressed) = inner.diagram.as_deref().map_or_else(
+            || (Vec::new(), 0, false),
+            |d| {
+                (
+                    d.page_names(),
+                    d.pages.iter().map(|p| p.cells.len()).sum(),
+                    d.compressed(),
+                )
+            },
+        );
         Ok(Opened {
             path: path.to_path_buf(),
-            pages: d.page_names(),
-            cells: d.pages.iter().map(|p| p.cells.len()).sum(),
-            compressed: d.compressed(),
+            pages,
+            cells,
+            compressed,
             error: inner.error.clone(),
         })
     }
 
     /// Parse and validate new file content. Returns whether it differs from before.
     fn load(&self, xml: String) -> bool {
+        self.load_parsed(xml, None)
+    }
+
+    /// Store already-parsed (or lazily parsed) XML content and emit validation status.
+    fn load_parsed(&self, xml: String, parsed: Option<Result<Diagram, String>>) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner.good_xml.is_some() && inner.xml == xml {
             return false;
         }
-        let error = match diagram::parse(&xml) {
+        let parsed = parsed.unwrap_or_else(|| diagram::parse(&xml));
+        let error = match parsed {
             Ok(d) => {
                 let problems = d.problems();
-                inner.diagram = Some(d);
+                inner.diagram = Some(Arc::new(d));
                 inner.good_xml = Some(xml.clone());
                 (!problems.is_empty()).then(|| problems.join("\n"))
             }
@@ -337,37 +366,105 @@ impl Document {
         Ok(watcher)
     }
 
-    /// Debounce change events and wait for a stable file size, then reload.
+    /// Debounce change events on one reusable worker thread per document and wait
+    /// for a stable file size, then reload.
     fn schedule_reload(self: &Arc<Self>) {
-        let generation = self.reload_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let doc = Arc::clone(self);
-        std::thread::spawn(move || {
-            let current = || doc.reload_generation.load(Ordering::SeqCst) == generation;
-            std::thread::sleep(RELOAD_DEBOUNCE);
-            let Some(path) = doc.path().filter(|_| current()) else {
+        let (lock, cv) = &*self.reload;
+        let should_spawn = {
+            let mut state = lock.lock().unwrap();
+            if state.stopped {
                 return;
-            };
-            let mut last = None;
-            for _ in 0..20 {
-                let len = std::fs::metadata(&path).map(|m| m.len()).ok();
-                if len.is_some_and(|l| l > 0) && len == last {
-                    break;
-                }
-                last = len;
-                std::thread::sleep(Duration::from_millis(60));
             }
-            if current() {
-                doc.sync_from_disk();
+            state.pending_at = Some(Instant::now() + RELOAD_DEBOUNCE);
+            cv.notify_one();
+            if state.worker_started {
+                false
+            } else {
+                state.worker_started = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let reload = Arc::clone(&self.reload);
+        std::thread::spawn(move || {
+            let (lock, cv) = &*reload;
+            loop {
+                let mut state = lock.lock().unwrap();
+                loop {
+                    if state.stopped {
+                        return;
+                    }
+                    let Some(deadline) = state.pending_at else {
+                        state = cv.wait(state).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        state.pending_at = None;
+                        break;
+                    }
+                    let (guard, _) = cv.wait_timeout(state, deadline - now).unwrap();
+                    state = guard;
+                }
+                drop(state);
+
+                let Some(doc) = weak.upgrade() else {
+                    return;
+                };
+                let Some(path) = doc.path() else {
+                    continue;
+                };
+                // Wait briefly for a stable non-zero file size; abort early if a newer
+                // filesystem event arrives or the document is closed.
+                let mut last = None;
+                let mut superseded = false;
+                for _ in 0..20 {
+                    let len = std::fs::metadata(&path).map(|m| m.len()).ok();
+                    if len.is_some_and(|l| l > 0) && len == last {
+                        break;
+                    }
+                    last = len;
+                    let state = lock.lock().unwrap();
+                    let (state, _) = cv
+                        .wait_timeout_while(state, Duration::from_millis(60), |s| {
+                            !s.stopped && s.pending_at.is_none()
+                        })
+                        .unwrap();
+                    if state.stopped {
+                        return;
+                    }
+                    if state.pending_at.is_some() {
+                        superseded = true;
+                        break;
+                    }
+                }
+                if !superseded {
+                    let still_idle = {
+                        let s = lock.lock().unwrap();
+                        !s.stopped && s.pending_at.is_none()
+                    };
+                    if still_idle {
+                        doc.sync_from_disk();
+                    }
+                }
             }
         });
     }
 
     /// After an agent's edit: make sure the viewer shows the file as it is now
     /// and return the current validation error.
-    pub async fn settle(&self) -> Option<String> {
-        // give editors that write in several steps a moment
+    pub async fn settle(self: &Arc<Self>) -> Option<String> {
+        let doc = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || doc.sync_from_disk()).await;
+        self.error().as_ref()?;
+        // If the file looks broken right now, give editors that write in several
+        // steps a brief moment to finish before reporting an error.
         tokio::time::sleep(Duration::from_millis(150)).await;
-        self.sync_from_disk();
+        let doc = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || doc.sync_from_disk()).await;
         self.error()
     }
 
@@ -378,7 +475,8 @@ impl Document {
     /// reported to the agent with its next result.
     pub fn save(&self, xml: &str, base: u64, changed: &[String], force: bool) -> Result<u64, String> {
         let path = self.path().ok_or("document has no file")?;
-        diagram::parse(xml).map_err(|e| format!("not saved, the diagram would be invalid: {e}"))?;
+        let parsed =
+            diagram::parse(xml).map_err(|e| format!("not saved, the diagram would be invalid: {e}"))?;
         let io = self.io.lock().unwrap();
         if !force {
             let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
@@ -396,7 +494,7 @@ impl Document {
             }
         }
         write_atomic(&path, xml).map_err(|e| format!("{}: {e}", path.display()))?;
-        self.load(xml.to_owned());
+        self.load_parsed(xml.to_owned(), Some(Ok(parsed)));
         drop(io);
         let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
         self.user_edits
@@ -420,15 +518,23 @@ impl Document {
     /// Rewrite compressed pages as plain XML. Returns whether the file changed.
     pub fn uncompress(&self) -> Result<bool, String> {
         let path = self.path().ok_or("document has no file")?;
-        {
+        let loaded = {
             let _io = self.io.lock().unwrap();
             let xml = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let Some(plain) = diagram::uncompress_file(&xml)? else {
                 return Ok(false);
             };
             write_atomic(&path, &plain).map_err(|e| format!("{}: {e}", path.display()))?;
+            self.load(plain)
+        };
+        if loaded {
+            let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+            self.emitter.emit(
+                name::DIAGRAM_CHANGED,
+                json!({ "doc": self.id, "path": path.display().to_string(), "version": version }),
+            );
+            self.changed();
         }
-        self.sync_from_disk();
         Ok(true)
     }
 
@@ -472,8 +578,8 @@ impl Document {
         self.waiters.lock().unwrap().push((token, waiter.clone()));
         let guard = WaiterGuard { doc: self, token };
         let outcome = self.feedback.wait(timeout, cancel, || self.changed()).await;
+        // WaiterGuard::drop removes the waiter and emits one consistent status update
         drop(guard);
-        self.changed();
         let items = match outcome {
             WaitOutcome::Items(items) => items,
             WaitOutcome::TimedOut => return Err(WaitEnd::TimedOut),
@@ -496,7 +602,6 @@ impl Document {
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         self.emitter
             .emit(name::FEEDBACK_DELIVERED, json!({ "doc": self.id, "ids": ids }));
-        self.changed();
         Ok(items)
     }
 
@@ -537,6 +642,9 @@ impl Document {
     pub fn close(&self) {
         self.feedback.close();
         self.inner.lock().unwrap().watcher = None;
+        let (lock, cv) = &*self.reload;
+        lock.lock().unwrap().stopped = true;
+        cv.notify_all();
     }
 }
 
@@ -754,5 +862,32 @@ mod tests {
         }];
         doc.submit(vec![c]);
         assert_eq!(doc.feedback.drain()[0].cells[0].line, Some(15));
+    }
+
+    /// P7: A burst of reload events reuses one debouncer worker and stops cleanly on `close()`.
+    #[test]
+    fn reload_burst_coalesces_on_single_worker() {
+        let (doc, sink) = doc();
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, SAMPLE);
+        doc.open(&path).unwrap();
+        sink.0.lock().unwrap().clear();
+
+        for i in 0..25 {
+            std::fs::write(&path, SAMPLE.replace("Postgres", &format!("DB-{i}"))).unwrap();
+            doc.schedule_reload();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wait_until(|| doc.xml().is_some_and(|x| x.contains("DB-24"))));
+        let reloads = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ev, _)| ev == name::DIAGRAM_CHANGED)
+            .count();
+        assert!(reloads <= 2, "expected coalesced reloads, got {reloads}");
+        doc.close();
+        assert!(doc.reload.0.lock().unwrap().stopped);
     }
 }
