@@ -24,7 +24,12 @@ the file**. The agent edits the XML, and the diagram reloads by itself. It is th
 
 ## Quick start
 
-1. **Build & install** (see [Development](#development)), or run `npm run tauri dev`.
+1. **Install** drawionotator from the [latest release](../../releases/latest) (macOS 13 or later, Windows, Linux):
+
+   ```sh
+   # macOS (Homebrew)
+   brew install --cask oberbichler/tap/drawionotator
+   ```
 
 2. **Connect your agent once** – click the agent chip in the title bar and copy the ready-made command, or:
 
