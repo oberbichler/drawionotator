@@ -14,11 +14,14 @@ use crate::feedback::{Action, CellRef, FeedbackItem, FeedbackKind, ShapeKind, Sk
 pub const INSTRUCTIONS: &str = "\
 drawionotator is a draw.io diagram viewer next to you for pair-designing diagrams with the user. \
 When they say \"open in drawionotator\" (\"öffne in drawionotator\"), call `open_diagram` with the .drawio file, \
-then loop: `wait_for_feedback` → edit the .drawio XML (drawionotator reloads itself) → `reply` with a one-line \
-summary, the handled ids and the cell ids you changed → `wait_for_feedback` again, until the user says they are \
-done. Comments name the cells by id and line in the file. Sketches are drawn by the user in red over the \
-diagram (freehand, arrows, rectangles, notes) and come with the cells they touch. The user can also edit the diagram in drawionotator \
-themselves: when a result says so, re-read the file before your next edit. Feedback is compact by default; call \
+then loop: `wait_for_feedback` → edit the diagram → `reply` (or pass `message`/`resolved_ids` directly to \
+`edit_diagram` to save a roundtrip) → `wait_for_feedback` again, until the user says they are done. \
+Prefer `edit_diagram` for incremental edits, styling, moving, grouping/combining shapes and cascading deletes \
+(faster, XML-safe, validates atomically); use `inspect_diagram` to query large or complex diagrams without \
+reading raw XML; direct XML editing remains available for full rewrites. Comments name the cells by id and \
+line in the file. Sketches are drawn by the user in red over the diagram (freehand, arrows, rectangles, notes) \
+and come with the cells they touch. The user can also edit the diagram in drawionotator themselves: when a \
+result says so, re-inspect or re-read before your next edit. Feedback is compact by default; call \
 `get_comments` only when you need full styles or full-resolution screenshots.";
 
 /// Result of a wait that ended because drawionotator quit.

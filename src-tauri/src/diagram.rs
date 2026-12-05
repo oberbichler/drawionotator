@@ -28,6 +28,8 @@ pub struct Cell {
     pub edge: bool,
     pub source: Option<String>,
     pub target: Option<String>,
+    /// Bounds `[x, y, width, height]` relative to `parent`, when present on `<mxGeometry>`.
+    pub geometry: Option<[f64; 4]>,
     /// 1-based line of the cell in the file (`None` for compressed pages).
     pub line: Option<u32>,
 }
@@ -59,6 +61,41 @@ impl Page {
             cells,
             cell_index,
         }
+    }
+
+    /// Cell with `id` on this page, in O(1).
+    pub fn cell(&self, id: &str) -> Option<&Cell> {
+        self.cell_index.get(id).and_then(|&i| self.cells.get(i))
+    }
+
+    /// Default drawing layer id on this page (the first child of the root cell, e.g. `"1"` or `"c1"`).
+    pub fn default_layer_id(&self) -> Option<&str> {
+        let root_id = self
+            .cells
+            .iter()
+            .find(|c| c.parent.is_none())
+            .map(|c| c.id.as_str())?;
+        self.cells
+            .iter()
+            .find(|c| c.parent.as_deref() == Some(root_id))
+            .map(|c| c.id.as_str())
+    }
+
+    /// Absolute bounds `[x, y, w, h]` of cell `id`, summing ancestor container offsets.
+    pub fn abs_bounds(&self, id: &str) -> Option<[f64; 4]> {
+        let cell = self.cell(id)?;
+        let [mut x, mut y, width, height] = cell.geometry?;
+        let mut cur = cell.parent.as_deref();
+        for _ in 0..32 {
+            let Some(pid) = cur else { break };
+            let Some(parent) = self.cell(pid) else { break };
+            if let Some([px, py, _, _]) = parent.geometry {
+                x += px;
+                y += py;
+            }
+            cur = parent.parent.as_deref();
+        }
+        Some([x, y, width, height])
     }
 }
 
@@ -242,6 +279,17 @@ fn cells(doc: &roxmltree::Document, model: roxmltree::Node, with_lines: bool) ->
             .and_then(|w| w.attribute("label"))
             .or_else(|| cell.attribute("value"))
             .unwrap_or_default();
+        let geometry = cell
+            .children()
+            .find(|n| n.has_tag_name("mxGeometry"))
+            .and_then(|g| {
+                if g.attribute("relative") == Some("1") {
+                    return None;
+                }
+                let f = |a: &str| g.attribute(a).and_then(|v| v.parse::<f64>().ok());
+                let (w, h) = (f("width")?, f("height")?);
+                Some([f("x").unwrap_or(0.0), f("y").unwrap_or(0.0), w, h])
+            });
         out.push(Cell {
             id,
             parent: cell.attribute("parent").map(str::to_owned),
@@ -251,6 +299,7 @@ fn cells(doc: &roxmltree::Document, model: roxmltree::Node, with_lines: bool) ->
             edge: cell.attribute("edge") == Some("1"),
             source: cell.attribute("source").map(str::to_owned),
             target: cell.attribute("target").map(str::to_owned),
+            geometry,
             line: with_lines.then(|| line_at(node.range().start)),
         });
     }

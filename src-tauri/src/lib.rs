@@ -22,6 +22,7 @@ mod bridge;
 mod commands;
 mod diagram;
 mod document;
+mod edit;
 mod events;
 mod feedback;
 mod http;

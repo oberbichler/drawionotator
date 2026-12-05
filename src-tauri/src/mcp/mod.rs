@@ -351,6 +351,8 @@ mod tests {
                 "wait_for_feedback",
                 "get_comments",
                 "reply",
+                "edit_diagram",
+                "inspect_diagram",
                 "viewer_status"
             ]
         );

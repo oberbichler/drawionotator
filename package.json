@@ -1,7 +1,7 @@
 {
   "name": "drawionotator",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "draw.io viewer for pair-designing diagrams with AI coding agents via MCP",
   "license": "ISC",
   "type": "module",
