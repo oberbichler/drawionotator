@@ -150,6 +150,4 @@ sent ──agent fetches──▶ delivered ──reply(resolved_ids)──▶ r
 - Stateless HTTP clients (MCP 2026-07-28 without the stdio bridge) are identified by their client name. Two such
   clients with the same name share in-flight call ids. The stdio bridge sends a per-process session id and is not
   affected.
-- Two bridges starting the app at the same moment (not via macOS `open`) can start a second instance, which then
-  reports that its port is taken.
 - Rare stencils are loaded from viewer.diagrams.net on demand. Without a network they fall back to a rectangle.

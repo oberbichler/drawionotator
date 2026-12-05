@@ -25,11 +25,11 @@ use crate::session::Session;
 /// aborted wait surfaces as an error, and agents then often stop the loop.
 /// An empty result just tells them to call again.
 const DEFAULT_WAIT: Duration = Duration::from_secs(50);
-const MAX_WAIT: Duration = Duration::from_secs(3600);
+const MAX_WAIT: Duration = Duration::from_hours(1);
 /// Longest wait when running as an MCP task. The client polls, but Copilot
 /// CLI fails a task that is still working after 600 s, so finish before that
 /// with an empty result.
-const TASK_WAIT: Duration = Duration::from_secs(540);
+const TASK_WAIT: Duration = Duration::from_mins(9);
 
 const PATH_PARAM: &str = "Diagram path, as returned by open_diagram";
 
@@ -212,7 +212,7 @@ pub async fn call_delivering(
             Err(e) => Err(e),
         },
         "get_comments" => match resolve_or_reopen(session, path).await {
-            Ok(doc) => get_comments(&doc, &args),
+            Ok(doc) => get_comments(&doc, &args).await,
             Err(e) => Err(e),
         },
         "viewer_status" => Ok(viewer_status(session, path)),
@@ -233,14 +233,19 @@ async fn resolve_or_reopen(session: &Arc<Session>, path: Option<&str>) -> Result
         Ok(doc) => return Ok(doc),
         Err(e) => e,
     };
-    let Some(raw) = path.filter(|p| std::path::Path::new(p).is_file()) else {
+    let Some(raw) = path.map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned) else {
         return Err(err);
     };
-    let (session, raw) = (Arc::clone(session), raw.to_owned());
-    tokio::task::spawn_blocking(move || session.open(&raw))
-        .await
-        .map_err(|e| e.to_string())?
-        .map(|(doc, _)| doc)
+    let session = Arc::clone(session);
+    tokio::task::spawn_blocking(move || {
+        let normalized = crate::paths::normalize(&raw).map_err(|_| err.clone())?;
+        if !normalized.is_file() {
+            return Err(err);
+        }
+        session.open(&raw).map(|(doc, _)| doc)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn strings(args: &Value, key: &str) -> Vec<String> {
@@ -264,11 +269,17 @@ async fn open_diagram(session: &Arc<Session>, args: &Value) -> Result<Vec<Value>
     // the agent reads the file now: earlier edits by the user are no news
     doc.take_user_edits();
     let mut done = String::new();
-    if uncompress && opened.compressed && doc.uncompress()? {
-        done = " Compressed pages were rewritten as plain XML.".into();
-        let st = doc.status();
-        opened.compressed = st.compressed;
-        opened.error = st.error;
+    if uncompress && opened.compressed {
+        let doc_uncomp = Arc::clone(&doc);
+        let changed = tokio::task::spawn_blocking(move || doc_uncomp.uncompress())
+            .await
+            .map_err(|e| e.to_string())??;
+        if changed {
+            done = " Compressed pages were rewritten as plain XML.".into();
+            let st = doc.status();
+            opened.compressed = st.compressed;
+            opened.error = st.error;
+        }
     }
     let pages = opened
         .pages
@@ -322,7 +333,17 @@ async fn wait_for_feedback(
         Err(WaitEnd::Cancelled) => return only("Cancelled.".into()),
         Err(WaitEnd::TimedOut) => Vec::new(),
     };
-    let mut content = feedback_content(&items, &doc.status(), &image_dir());
+    let status = doc.status();
+    let has_images = items.iter().any(|i| i.image.is_some());
+    let mut content = if has_images {
+        let items_clone = items.clone();
+        let dir = image_dir();
+        tokio::task::spawn_blocking(move || feedback_content(&items_clone, &status, &dir))
+            .await
+            .unwrap_or_default()
+    } else {
+        feedback_content(&items, &status, &image_dir())
+    };
     let note = user_edit_note(doc.take_user_edits().as_deref());
     if !note.is_empty() {
         content.push(text(note.trim_start()));
@@ -330,7 +351,7 @@ async fn wait_for_feedback(
     (content, items)
 }
 
-async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
+async fn reply(doc: &Arc<Document>, args: &Value) -> Vec<Value> {
     let message = args.get("message").and_then(Value::as_str).unwrap_or_default();
     let resolved = strings(args, "resolved_ids");
     let changed = strings(args, "changed_cells");
@@ -344,10 +365,7 @@ async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
     };
     let mut unknown = String::new();
     if let Some(d) = doc.diagram() {
-        let missing: Vec<&String> = changed
-            .iter()
-            .filter(|id| !d.pages.iter().any(|p| p.cells.iter().any(|c| &&c.id == id)))
-            .collect();
+        let missing: Vec<&String> = changed.iter().filter(|id| !d.contains_cell(id)).collect();
         if !missing.is_empty() {
             let _ = write!(unknown, " (changed_cells not found in the file: {missing:?})");
         }
@@ -360,7 +378,7 @@ async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
     ))]
 }
 
-fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String> {
+async fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String> {
     let ids = strings(args, "ids");
     if ids.is_empty() {
         return Err("pass the comment ids, e.g. {\"ids\": [\"c3\"]}".into());
@@ -372,11 +390,20 @@ fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String> {
             doc.display_path()
         ));
     }
-    let mut content = details_content(&found, &image_dir());
-    let missing: Vec<&String> = ids
+    let missing: Vec<String> = ids
         .iter()
         .filter(|id| !found.iter().any(|f| &f.id == *id))
+        .cloned()
         .collect();
+    let has_images = found.iter().any(|i| i.image.is_some());
+    let mut content = if has_images {
+        let dir = image_dir();
+        tokio::task::spawn_blocking(move || details_content(&found, &dir))
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        details_content(&found, &image_dir())
+    };
     if !missing.is_empty() {
         content.push(text(format!("Unknown ids: {missing:?}")));
     }
@@ -619,6 +646,20 @@ mod tests {
         let r = call(&session, Some("a"), &wait).await;
         assert_eq!(r["isError"], false, "{r}");
         assert!(result_text(&r).contains("Keep waiting"));
+        assert_eq!(session.documents().len(), 1);
+    }
+
+    /// S4: `resolve_or_reopen` normalises `file://` URLs before checking file existence.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restarted_viewer_reopens_file_url() {
+        let session = Session::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let file = sample_in(&dir, "url test.drawio");
+        let url = format!("file://{}", file.replace(' ', "%20"));
+        let wait = json!({ "name": "wait_for_feedback", "arguments": { "path": url, "timeout_seconds": 0 } });
+        let r = call(&session, Some("a"), &wait).await;
+        assert_eq!(r["isError"], false, "{r}");
         assert_eq!(session.documents().len(), 1);
     }
 

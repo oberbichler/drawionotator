@@ -86,6 +86,11 @@ pub fn closed_by_user(port: u16) -> bool {
     closed_marker(port).exists()
 }
 
+/// Lock file serialising on-demand viewer launches across `--mcp` bridge processes.
+pub fn launch_lock(port: u16) -> PathBuf {
+    std::env::temp_dir().join(format!("drawionotator-{port}.launch.lock"))
+}
+
 pub fn absolutize(raw: &str) -> String {
     std::fs::canonicalize(raw).map_or_else(|_| raw.to_owned(), |p| p.display().to_string())
 }

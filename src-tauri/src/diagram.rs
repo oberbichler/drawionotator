@@ -8,7 +8,7 @@
 //! (`base64(deflateRaw(encodeURIComponent(xml)))`). A bare `<mxGraphModel>`
 //! root (old `.xml` exports) is a single page.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
 
@@ -41,6 +41,25 @@ pub struct Page {
     /// Stored compressed: the agent cannot edit it as XML.
     pub compressed: bool,
     pub cells: Vec<Cell>,
+    /// Cell id → first index in `cells`, for O(1) lookups.
+    #[serde(skip)]
+    cell_index: HashMap<String, usize>,
+}
+
+impl Page {
+    fn new(id: Option<String>, name: String, compressed: bool, cells: Vec<Cell>) -> Self {
+        let mut cell_index = HashMap::with_capacity(cells.len());
+        for (i, c) in cells.iter().enumerate() {
+            cell_index.entry(c.id.clone()).or_insert(i);
+        }
+        Self {
+            id,
+            name,
+            compressed,
+            cells,
+            cell_index,
+        }
+    }
 }
 
 /// A parsed `.drawio` file.
@@ -57,7 +76,12 @@ impl Diagram {
     /// Cell `id` on the 1-based page `page`.
     pub fn cell(&self, page: u32, id: &str) -> Option<&Cell> {
         let page = self.pages.get(usize::try_from(page).ok()?.checked_sub(1)?)?;
-        page.cells.iter().find(|c| c.id == id)
+        page.cell_index.get(id).and_then(|&i| page.cells.get(i))
+    }
+
+    /// Whether any page contains a cell with `id`.
+    pub fn contains_cell(&self, id: &str) -> bool {
+        self.pages.iter().any(|p| p.cell_index.contains_key(id))
     }
 
     pub fn page_names(&self) -> Vec<String> {
@@ -70,13 +94,12 @@ impl Diagram {
         for (i, page) in self.pages.iter().enumerate() {
             let at = |c: &Cell| c.line.map_or_else(String::new, |l| format!(" (line {l})"));
             let where_ = format!("page {} \"{}\"", i + 1, page.name);
-            let mut seen = HashSet::new();
+            let mut ids = HashSet::with_capacity(page.cells.len());
             for c in &page.cells {
-                if !seen.insert(c.id.as_str()) {
+                if !ids.insert(c.id.as_str()) {
                     out.push(format!("{where_}: duplicate cell id `{}`{}", c.id, at(c)));
                 }
             }
-            let ids: HashSet<&str> = page.cells.iter().map(|c| c.id.as_str()).collect();
             for c in &page.cells {
                 for (what, r) in [
                     ("parent", &c.parent),
@@ -124,12 +147,7 @@ pub fn parse(xml: &str) -> Result<Diagram, String> {
                     .map_or_else(|| format!("Page-{}", i + 1), str::to_owned);
                 let id = d.attribute("id").map(str::to_owned);
                 let page = if let Some(model) = d.children().find(|n| n.has_tag_name("mxGraphModel")) {
-                    Page {
-                        id,
-                        name,
-                        compressed: false,
-                        cells: cells(&doc, model)?,
-                    }
+                    Page::new(id, name, false, cells(&doc, model, true)?)
                 } else {
                     // only text nodes: an XML comment inside <diagram> is not page data
                     let text: String = d
@@ -138,25 +156,16 @@ pub fn parse(xml: &str) -> Result<Diagram, String> {
                         .filter_map(|n| n.text())
                         .collect();
                     let text = text.trim();
-                    let cells = if text.is_empty() {
+                    let page_cells = if text.is_empty() {
                         Vec::new()
                     } else {
                         let inner = decompress(text)
                             .map_err(|e| format!("page {} \"{name}\": cannot decompress: {e}", i + 1))?;
                         let inner_doc = roxmltree::Document::parse(&inner)
                             .map_err(|e| format!("page {} \"{name}\": invalid XML: {e}", i + 1))?;
-                        let mut cells = cells(&inner_doc, inner_doc.root_element())?;
-                        for c in &mut cells {
-                            c.line = None;
-                        }
-                        cells
+                        cells(&inner_doc, inner_doc.root_element(), false)?
                     };
-                    Page {
-                        id,
-                        name,
-                        compressed: !text.is_empty(),
-                        cells,
-                    }
+                    Page::new(id, name, !text.is_empty(), page_cells)
                 };
                 pages.push(page);
             }
@@ -164,19 +173,17 @@ pub fn parse(xml: &str) -> Result<Diagram, String> {
                 return Err("<mxfile> contains no <diagram> page".into());
             }
         }
-        "mxGraphModel" => pages.push(Page {
-            id: None,
-            name: "Page-1".into(),
-            compressed: false,
-            cells: cells(&doc, root)?,
-        }),
+        "mxGraphModel" => pages.push(Page::new(None, "Page-1".into(), false, cells(&doc, root, true)?)),
         other => return Err(format!("not a draw.io file: root element is <{other}>")),
     }
     Ok(Diagram { pages })
 }
 
 /// Cells of an `<mxGraphModel>` (or its `<root>`).
-fn cells(doc: &roxmltree::Document, model: roxmltree::Node) -> Result<Vec<Cell>, String> {
+///
+/// Line numbers are computed in a single forward scan (O(n) total) instead of calling
+/// `doc.text_pos_at` per cell (which rescans from byte 0 on every call, O(n²)).
+fn cells(doc: &roxmltree::Document, model: roxmltree::Node, with_lines: bool) -> Result<Vec<Cell>, String> {
     let root = if model.has_tag_name("root") {
         model
     } else {
@@ -185,6 +192,27 @@ fn cells(doc: &roxmltree::Document, model: roxmltree::Node) -> Result<Vec<Cell>,
             .find(|n| n.has_tag_name("root"))
             .ok_or("<mxGraphModel> has no <root>")?
     };
+    let bytes = doc.input_text().as_bytes();
+    let mut scan_pos = 0usize;
+    let mut line_no = 1u32;
+    let mut line_at = |offset: usize| -> u32 {
+        let end = offset.min(bytes.len());
+        if end < scan_pos {
+            return doc.text_pos_at(offset).row;
+        }
+        let mut i = scan_pos;
+        while i < end {
+            match bytes[i] {
+                b'\n' => line_no += 1,
+                b'\r' if bytes.get(i + 1) != Some(&b'\n') => line_no += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        scan_pos = end;
+        line_no
+    };
+
     let mut out = Vec::new();
     for node in root.children().filter(roxmltree::Node::is_element) {
         // <object id label …><mxCell …/></object> carries id and label outside
@@ -203,8 +231,12 @@ fn cells(doc: &roxmltree::Document, model: roxmltree::Node) -> Result<Vec<Cell>,
                 .map(str::to_owned)
         };
         let id = attr("id").ok_or_else(|| {
-            let pos = doc.text_pos_at(node.range().start);
-            format!("cell without id (line {})", pos.row)
+            let row = if with_lines {
+                line_at(node.range().start)
+            } else {
+                doc.text_pos_at(node.range().start).row
+            };
+            format!("cell without id (line {row})")
         })?;
         let raw_label = wrapper
             .and_then(|w| w.attribute("label"))
@@ -219,7 +251,7 @@ fn cells(doc: &roxmltree::Document, model: roxmltree::Node) -> Result<Vec<Cell>,
             edge: cell.attribute("edge") == Some("1"),
             source: cell.attribute("source").map(str::to_owned),
             target: cell.attribute("target").map(str::to_owned),
-            line: Some(doc.text_pos_at(node.range().start).row),
+            line: with_lines.then(|| line_at(node.range().start)),
         });
     }
     Ok(out)
@@ -230,7 +262,7 @@ pub fn plain_label(html: &str) -> String {
     if !html.contains('<') && !html.contains('&') {
         return html.trim().to_owned();
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
@@ -239,25 +271,41 @@ pub fn plain_label(html: &str) -> String {
             rest = "";
             break;
         };
-        let tag = rest[start + 1..start + end].trim().to_ascii_lowercase();
-        if tag.starts_with("br") || tag == "/div" || tag == "/p" || tag == "/li" {
+        let tag = rest[start + 1..start + end].trim();
+        let is_br = tag
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"br"));
+        if is_br
+            || tag.eq_ignore_ascii_case("/div")
+            || tag.eq_ignore_ascii_case("/p")
+            || tag.eq_ignore_ascii_case("/li")
+        {
             out.push('\n');
         }
         rest = &rest[start + end + 1..];
     }
     out.push_str(rest);
-    let out = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    out.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    if out.contains('&') {
+        out = out
+            .replace("&nbsp;", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&");
+    }
+    if !out.contains('\n') {
+        return out.trim().to_owned();
+    }
+    let mut cleaned = String::with_capacity(out.len());
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(line);
+    }
+    cleaned
 }
 
 /// Largest decompressed page accepted.
