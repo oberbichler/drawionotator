@@ -331,7 +331,7 @@ fn b4_large_diagram_operations() {
         let d = diagram::parse(&plain).unwrap();
         let p = d.problems();
         parse_samples.push(t0.elapsed());
-        assert!(p.is_empty());
+        assert_eq!(p, Vec::<String>::new());
     }
     report("B4a parse+problems (1500 plain)", &mut parse_samples, "");
 
