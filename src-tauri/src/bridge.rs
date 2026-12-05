@@ -695,7 +695,10 @@ impl PostError {
 }
 
 fn retry_safe_tool(name: Option<&str>) -> bool {
-    matches!(name, Some("wait_for_feedback" | "get_comments" | "viewer_status"))
+    matches!(
+        name,
+        Some("wait_for_feedback" | "get_comments" | "viewer_status" | "inspect_diagram")
+    )
 }
 
 /// Tool calls that can run twice without side effects.

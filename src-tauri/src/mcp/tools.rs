@@ -14,10 +14,12 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::text::{
-    closed_note, compressed_note, details_content, error_note, feedback_content, quit_note, text,
+    closed_note, compressed_note, details_content, error_note, feedback_content, quit_note, shorten, text,
     user_edit_note,
 };
+use crate::diagram::{Cell, Page};
 use crate::document::{Document, WaitEnd, Waiter};
+use crate::edit::{self, PageRef};
 use crate::feedback::FeedbackItem;
 use crate::session::Session;
 
@@ -33,6 +35,7 @@ const TASK_WAIT: Duration = Duration::from_mins(9);
 
 const PATH_PARAM: &str = "Diagram path, as returned by open_diagram";
 
+#[allow(clippy::too_many_lines)]
 pub fn definitions() -> Value {
     json!([
         {
@@ -110,6 +113,68 @@ pub fn definitions() -> Value {
                 "required": ["path", "message"]
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "edit_diagram",
+            "title": "Batch-edit diagram",
+            "description": "Apply structured batch edits atomically without reading/rewriting raw XML: faster, \
+                XML-safe, preserves untouched cells/attributes and auto-validates. Ops: add_vertex, add_edge, \
+                relabel, style (set/unset/replace on id or ids), geometry (x/y/w/h/dx/dy on id or ids), connect, \
+                reparent (keep_position), group (wraps ids into a container/swimlane with z-order & relative coords), \
+                ungroup, align (axis + optional distribute/gap), delete (cascades children & edges by default), \
+                add_page. Pass `message` (and optional `resolved_ids`) to reply and flash changed cells in the same call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": PATH_PARAM },
+                    "page": { "description": "Default target page: 1-based number or page name (default: current page)" },
+                    "ops": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Operations applied in order, each an object with `op`: \
+                            `add_vertex` {x,y,w?,h?,id?,label?,style?,parent?}, \
+                            `add_edge` {source?,target?,id?,label?,style?,points?,parent?}, \
+                            `relabel` {id,label}, \
+                            `style` {id|ids,set?,unset?,replace?}, \
+                            `geometry` {id|ids,x?,y?,w?,h?,dx?,dy?}, \
+                            `connect` {id,source?,target?,points?}, \
+                            `reparent` {id|ids,parent,keep_position?}, \
+                            `group` {ids,id?,label?,style?,padding?}, \
+                            `ungroup` {id}, \
+                            `align` {ids,axis?,distribute?,gap?}, \
+                            `delete` {ids,cascade?}, \
+                            `add_page` {name,id?}",
+                        "items": { "type": "object", "required": ["op"] }
+                    },
+                    "message": { "type": "string", "description": "Optional one-line reply shown to the user (saves a separate reply call)" },
+                    "resolved_ids": { "type": "array", "items": { "type": "string" }, "description": "Comment ids to mark resolved" }
+                },
+                "required": ["path", "ops"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "inspect_diagram",
+            "title": "Inspect diagram structure",
+            "description": "Compact query over a diagram's pages, containers/groups, cells, bounds and edges \
+                without reading raw XML. Ideal for large or complex diagrams: filter by `ids` (full neighborhood: \
+                children + incoming/outgoing edges), `container`, `query` (id/label search), `area` ([x,y,w,h]), \
+                or paginate with `offset`/`limit`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": PATH_PARAM },
+                    "page": { "description": "1-based page number or page name (default: current page)" },
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "Inspect specific cell ids with full details, children and connected edges" },
+                    "container": { "type": "string", "description": "List cells inside this container/group id" },
+                    "query": { "type": "string", "description": "Case-insensitive substring search in cell id or label" },
+                    "area": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "Bounding box [x, y, w, h] in diagram coordinates" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Pagination offset (default 0)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max cells returned (default 60)" }
+                },
+                "required": ["path"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
         },
         {
             "name": "viewer_status",
@@ -213,6 +278,14 @@ pub async fn call_delivering(
         },
         "get_comments" => match resolve_or_reopen(session, path).await {
             Ok(doc) => get_comments(&doc, &args).await,
+            Err(e) => Err(e),
+        },
+        "edit_diagram" => match resolve_or_reopen(session, path).await {
+            Ok(doc) => edit_diagram(&doc, &args).await,
+            Err(e) => Err(e),
+        },
+        "inspect_diagram" => match resolve_or_reopen(session, path).await {
+            Ok(doc) => inspect_diagram(&doc, &args),
             Err(e) => Err(e),
         },
         "viewer_status" => Ok(viewer_status(session, path)),
@@ -408,6 +481,382 @@ async fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String
         content.push(text(format!("Unknown ids: {missing:?}")));
     }
     Ok(content)
+}
+
+async fn edit_diagram(doc: &Arc<Document>, args: &Value) -> Result<Vec<Value>, String> {
+    let ops_val = args.get("ops").ok_or("missing 'ops'")?;
+    let ops = edit::parse_ops(ops_val)?;
+    let page: Option<PageRef> = match args.get("page") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).map_err(|e| format!("invalid 'page': {e}"))?)
+        }
+        _ => None,
+    };
+    let op_count = ops.len();
+    let doc_bg = Arc::clone(doc);
+    let page_bg = page.clone();
+    let outcome = tokio::task::spawn_blocking(move || doc_bg.apply_edits(page_bg.as_ref(), &ops))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let message = args.get("message").and_then(Value::as_str).map(str::trim);
+    let resolved = strings(args, "resolved_ids");
+    let replied = message.is_some_and(|m| !m.is_empty()) || !resolved.is_empty();
+    if replied {
+        doc.agent_message(message.unwrap_or_default(), &resolved, &outcome.changed_cells);
+    }
+
+    let mut summary = format!("Applied {op_count} op(s) to {}.", doc.display_path());
+    if outcome.uncompressed {
+        summary.push_str(" Uncompressed pages as plain XML.");
+    }
+    if !outcome.created_cells.is_empty() {
+        let _ = write!(summary, " Created: {:?}.", outcome.created_cells);
+    }
+    if !outcome.changed_cells.is_empty() {
+        let shown: Vec<&str> = outcome
+            .changed_cells
+            .iter()
+            .take(20)
+            .map(String::as_str)
+            .collect();
+        let extra = outcome.changed_cells.len().saturating_sub(shown.len());
+        if extra > 0 {
+            let _ = write!(summary, " Changed: {shown:?} (+{extra} more).");
+        } else {
+            let _ = write!(summary, " Changed: {shown:?}.");
+        }
+    }
+    if !outcome.deleted_cells.is_empty() {
+        let _ = write!(
+            summary,
+            " Deleted ({}): {:?}.",
+            outcome.deleted_cells.len(),
+            outcome.deleted_cells
+        );
+    }
+    summary.push_str(" The file is valid.");
+    if replied {
+        let _ = write!(
+            summary,
+            " Shown to the user. Now call wait_for_feedback (path \"{}\") again.",
+            doc.display_path()
+        );
+    }
+    summary.push_str(&user_edit_note(doc.take_user_edits().as_deref()));
+    Ok(vec![text(summary)])
+}
+
+const INSPECT_DEFAULT_LIMIT: usize = 60;
+const INSPECT_MAX_LIMIT: usize = 200;
+
+fn resolve_inspect_page<'a>(
+    pages: &'a [Page],
+    arg: Option<&Value>,
+    current_page: u32,
+) -> Result<(usize, &'a Page), String> {
+    let idx = match arg {
+        None | Some(Value::Null) => usize::try_from(current_page.max(1))
+            .unwrap_or(1)
+            .saturating_sub(1),
+        Some(v) => {
+            let sel: PageRef =
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid 'page': {e}"))?;
+            match sel {
+                PageRef::Number(n) => usize::try_from(n)
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or_else(|| format!("invalid page number {n}"))?,
+                PageRef::Name(name) => pages
+                    .iter()
+                    .position(|p| p.name == name || p.id.as_deref() == Some(name.as_str()))
+                    .or_else(|| pages.iter().position(|p| p.name.eq_ignore_ascii_case(&name)))
+                    .ok_or_else(|| format!("page \"{name}\" not found"))?,
+            }
+        }
+    };
+    pages.get(idx).map(|p| (idx, p)).ok_or_else(|| {
+        format!(
+            "page {} does not exist (diagram has {} pages)",
+            idx + 1,
+            pages.len()
+        )
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn inspect_diagram(doc: &Document, args: &Value) -> Result<Vec<Value>, String> {
+    let d = doc.diagram().ok_or("diagram not loaded yet")?;
+    let st = doc.status();
+    let (page_idx, page) = resolve_inspect_page(&d.pages, args.get("page"), st.current_page)?;
+    let layer_id = page.default_layer_id();
+
+    let ids = strings(args, "ids");
+    let container = args
+        .get("container")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let area: Option<[f64; 4]> = args.get("area").and_then(|v| {
+        let arr = v.as_array()?;
+        if arr.len() != 4 {
+            return None;
+        }
+        Some([
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ])
+    });
+    let offset = args
+        .get("offset")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(INSPECT_DEFAULT_LIMIT)
+        .clamp(1, INSPECT_MAX_LIMIT);
+
+    // Count direct children per parent in one O(n) pass to identify containers/groups
+    let mut child_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut vertices = 0usize;
+    let mut edges = 0usize;
+    for c in &page.cells {
+        if c.vertex {
+            vertices += 1;
+        } else if c.edge {
+            edges += 1;
+        }
+        if let Some(p) = c.parent.as_deref()
+            && Some(p) != layer_id
+            && (c.vertex || c.edge)
+        {
+            *child_counts.entry(p).or_insert(0) += 1;
+        }
+    }
+    let containers: Vec<(&Cell, usize)> = page
+        .cells
+        .iter()
+        .filter_map(|c| {
+            let n = *child_counts.get(c.id.as_str())?;
+            (c.vertex && n > 0).then_some((c, n))
+        })
+        .collect();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Diagram: {} · page {}/{} \"{}\" ({vertices} vertices, {edges} edges, {} container(s))",
+        doc.display_path(),
+        page_idx + 1,
+        d.pages.len(),
+        page.name,
+        containers.len()
+    );
+    if d.pages.len() > 1 {
+        let names: Vec<String> = d
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{} \"{}\" ({})", i + 1, p.name, p.cells.len()))
+            .collect();
+        let _ = writeln!(out, "Pages: {}", names.join(", "));
+    }
+
+    // Mode 1: Detailed neighborhood inspection for specific cell ids
+    if !ids.is_empty() {
+        let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut children_by_parent: std::collections::HashMap<&str, Vec<&Cell>> =
+            std::collections::HashMap::new();
+        let mut incoming: std::collections::HashMap<&str, Vec<&Cell>> = std::collections::HashMap::new();
+        let mut outgoing: std::collections::HashMap<&str, Vec<&Cell>> = std::collections::HashMap::new();
+        for c in &page.cells {
+            if let Some(p) = c.parent.as_deref()
+                && id_set.contains(p)
+            {
+                children_by_parent.entry(p).or_default().push(c);
+            }
+            if c.edge {
+                if let Some(s) = c.source.as_deref()
+                    && id_set.contains(s)
+                {
+                    outgoing.entry(s).or_default().push(c);
+                }
+                if let Some(t) = c.target.as_deref()
+                    && id_set.contains(t)
+                {
+                    incoming.entry(t).or_default().push(c);
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        for id in &ids {
+            let Some(cell) = page.cell(id) else {
+                missing.push(id.as_str());
+                continue;
+            };
+            let _ = writeln!(out, "- {}", format_inspect_cell(page, cell, layer_id, true));
+            if let Some(style) = cell.style.as_deref().filter(|s| !s.is_empty()) {
+                let _ = writeln!(out, "  style: {style}");
+            }
+            if let Some(ch) = children_by_parent.get(id.as_str()) {
+                let list: Vec<String> = ch
+                    .iter()
+                    .take(25)
+                    .map(|c| format!("`{}` \"{}\"", c.id, shorten(&c.label, 40).0))
+                    .collect();
+                let extra = ch.len().saturating_sub(list.len());
+                let more = if extra > 0 {
+                    format!(" (+{extra} more)")
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(out, "  children ({}): {}{more}", ch.len(), list.join(", "));
+            }
+            if let Some(edges_out) = outgoing.get(id.as_str()) {
+                let list: Vec<String> = edges_out.iter().take(20).map(|e| format_edge_brief(e)).collect();
+                let _ = writeln!(out, "  outgoing ({}): {}", edges_out.len(), list.join("; "));
+            }
+            if let Some(edges_in) = incoming.get(id.as_str()) {
+                let list: Vec<String> = edges_in.iter().take(20).map(|e| format_edge_brief(e)).collect();
+                let _ = writeln!(out, "  incoming ({}): {}", edges_in.len(), list.join("; "));
+            }
+        }
+        if !missing.is_empty() {
+            let _ = writeln!(out, "Not found on page {}: {missing:?}", page_idx + 1);
+        }
+        return Ok(vec![text(out.trim_end().to_owned())]);
+    }
+
+    // Mode 2: Filtered or paginated overview
+    let unfiltered = container.is_none() && query.is_none() && area.is_none();
+    if unfiltered && !containers.is_empty() && offset == 0 {
+        let _ = writeln!(out, "Containers:");
+        for (c, n) in containers.iter().take(25) {
+            let _ = writeln!(
+                out,
+                "- {} · {n} children",
+                format_inspect_cell(page, c, layer_id, false)
+            );
+        }
+        if containers.len() > 25 {
+            let _ = writeln!(out, "- … and {} more containers", containers.len() - 25);
+        }
+    }
+
+    if let Some(cid) = container
+        && page.cell(cid).is_none()
+    {
+        return Err(format!("container `{cid}` not found on page {}", page_idx + 1));
+    }
+
+    let mut matched: Vec<&Cell> = Vec::new();
+    for c in &page.cells {
+        if !c.vertex && !c.edge {
+            continue;
+        }
+        if let Some(cid) = container
+            && c.parent.as_deref() != Some(cid)
+        {
+            continue;
+        }
+        if let Some(q) = query.as_deref() {
+            let hit = c.id.to_ascii_lowercase().contains(q) || c.label.to_ascii_lowercase().contains(q);
+            if !hit {
+                continue;
+            }
+        }
+        if let Some([ax, ay, aw, ah]) = area {
+            let Some([bx, by, bw, bh]) = page.abs_bounds(&c.id) else {
+                continue;
+            };
+            if bx + bw < ax || bx > ax + aw || by + bh < ay || by > ay + ah {
+                continue;
+            }
+        }
+        matched.push(c);
+    }
+
+    let total = matched.len();
+    let shown: Vec<&Cell> = matched.into_iter().skip(offset).take(limit).collect();
+    if shown.is_empty() {
+        let _ = writeln!(out, "No matching cells.");
+    } else {
+        let _ = writeln!(
+            out,
+            "Cells ({}..{} of {total}):",
+            offset + 1,
+            offset + shown.len()
+        );
+        for c in &shown {
+            let _ = writeln!(out, "- {}", format_inspect_cell(page, c, layer_id, false));
+        }
+        if offset + shown.len() < total {
+            let _ = writeln!(
+                out,
+                "… {} more cells — narrow with `container`, `query`, `area`, `ids`, or `offset: {}`.",
+                total - (offset + shown.len()),
+                offset + shown.len()
+            );
+        }
+    }
+    if let Some(err) = st.error.as_deref() {
+        out.push_str(&error_note(Some(err)));
+    }
+    Ok(vec![text(out.trim_end().to_owned())])
+}
+
+fn format_inspect_cell(page: &Page, cell: &Cell, layer_id: Option<&str>, include_local: bool) -> String {
+    let kind = if cell.edge { "edge" } else { "vertex" };
+    let mut line = format!("{kind} `{}`", cell.id);
+    let label = cell.label.trim().replace('\n', " ⏎ ");
+    if !label.is_empty() {
+        let (short, _) = shorten(&label, 60);
+        let _ = write!(line, " \"{short}\"");
+    }
+    if let Some(l) = cell.line {
+        let _ = write!(line, " (line {l})");
+    }
+    if cell.edge {
+        let s = cell.source.as_deref().unwrap_or("(loose)");
+        let t = cell.target.as_deref().unwrap_or("(loose)");
+        let _ = write!(line, " `{s}` → `{t}`");
+    } else if let Some([ax, ay, w, h]) = page.abs_bounds(&cell.id) {
+        let _ = write!(line, " at ({ax:.0}, {ay:.0}) {w:.0}×{h:.0}");
+        if include_local
+            && let Some([lx, ly, _, _]) = cell.geometry
+            && ((lx - ax).abs() > 0.5 || (ly - ay).abs() > 0.5)
+        {
+            let _ = write!(line, " [local ({lx:.0}, {ly:.0})]");
+        }
+    }
+    if let Some(p) = cell.parent.as_deref()
+        && Some(p) != layer_id
+    {
+        let _ = write!(line, " in `{p}`");
+    }
+    line
+}
+
+fn format_edge_brief(e: &Cell) -> String {
+    let s = e.source.as_deref().unwrap_or("(loose)");
+    let t = e.target.as_deref().unwrap_or("(loose)");
+    let label = e.label.trim();
+    if label.is_empty() {
+        format!("`{}` `{s}` → `{t}`", e.id)
+    } else {
+        format!("`{}` \"{}\" `{s}` → `{t}`", e.id, shorten(label, 30).0)
+    }
 }
 
 /// Compact one-line-per-field status (cheaper than pretty JSON).
@@ -817,5 +1266,147 @@ mod tests {
         assert!(result_text(&r).contains("No diagram is open"));
         let r = call(&session, None, &json!({ "name": "frobnicate" })).await;
         assert!(result_text(&r).contains("unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn edit_diagram_applies_batch_and_replies_in_one_call() {
+        let session = Session::new(0);
+        let sink = Arc::new(RecordingSink::default());
+        session.set_sink(sink.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let file = sample_in(&dir, "edit.drawio");
+        call(
+            &session,
+            Some("a"),
+            &json!({ "name": "open_diagram", "arguments": { "path": file } }),
+        )
+        .await;
+
+        let r = call(
+            &session,
+            Some("a"),
+            &json!({
+                "name": "edit_diagram",
+                "arguments": {
+                    "path": file,
+                    "ops": [
+                        { "op": "add_vertex", "id": "cache", "label": "Redis", "x": 400, "y": 40, "w": 100, "h": 60 },
+                        { "op": "add_edge", "id": "e2", "source": "api", "target": "cache", "label": "GET" },
+                        { "op": "group", "id": "grp", "ids": ["api", "db"], "label": "Core" },
+                        { "op": "style", "ids": ["api", "cache"], "set": { "fillColor": "#dae8fc" } }
+                    ],
+                    "message": "Added Redis and grouped core services",
+                    "resolved_ids": ["c1"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(r["isError"], false, "{r}");
+        let t = result_text(&r);
+        assert!(
+            t.contains("Applied 4 op(s)") && t.contains("Shown to the user."),
+            "{t}"
+        );
+        let msg = sink.last(name::AGENT_MESSAGE).unwrap();
+        assert_eq!(msg["resolved"], json!(["c1"]));
+        assert!(msg["highlight"].to_string().contains("cache"));
+        assert!(msg["highlight"].to_string().contains("grp"));
+
+        // Invalid op rolls back cleanly without modifying disk
+        let before_disk = std::fs::read_to_string(&file).unwrap();
+        let bad = call(
+            &session,
+            Some("a"),
+            &json!({
+                "name": "edit_diagram",
+                "arguments": {
+                    "path": file,
+                    "ops": [
+                        { "op": "relabel", "id": "cache", "label": "Temp" },
+                        { "op": "delete", "ids": ["nonexistent"] }
+                    ]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad["isError"], true);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before_disk);
+    }
+
+    #[tokio::test]
+    async fn inspect_diagram_queries_containers_ids_search_and_area() {
+        let session = Session::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("arch.drawio");
+        std::fs::write(&file_path, include_str!("../../../examples/architecture.drawio")).unwrap();
+        let file = file_path.canonicalize().unwrap().display().to_string();
+        call(
+            &session,
+            None,
+            &json!({ "name": "open_diagram", "arguments": { "path": file } }),
+        )
+        .await;
+
+        // Overview lists containers
+        let ov = result_text(
+            &call(
+                &session,
+                None,
+                &json!({ "name": "inspect_diagram", "arguments": { "path": file } }),
+            )
+            .await,
+        );
+        assert!(ov.contains("Containers:") && ov.contains("`cluster`"), "{ov}");
+
+        // Container filter
+        let cl = result_text(
+            &call(
+                &session,
+                None,
+                &json!({ "name": "inspect_diagram", "arguments": { "path": file, "container": "cluster" } }),
+            )
+            .await,
+        );
+        assert!(
+            cl.contains("`gateway`") && cl.contains("`orders`") && !cl.contains("`cdn`"),
+            "{cl}"
+        );
+
+        // Detailed id neighborhood (incoming & outgoing edges + style)
+        let id_view = result_text(
+            &call(
+                &session,
+                None,
+                &json!({ "name": "inspect_diagram", "arguments": { "path": file, "ids": ["orders"] } }),
+            )
+            .await,
+        );
+        assert!(
+            id_view.contains("outgoing (2):")
+                && id_view.contains("incoming (1):")
+                && id_view.contains("style:"),
+            "{id_view}"
+        );
+
+        // Query + Area + Page 2
+        let q = result_text(
+            &call(
+                &session,
+                None,
+                &json!({ "name": "inspect_diagram", "arguments": { "path": file, "query": "service" } }),
+            )
+            .await,
+        );
+        assert!(q.contains("`orders`") && q.contains("`catalog`"), "{q}");
+
+        let p2 = result_text(
+            &call(
+                &session,
+                None,
+                &json!({ "name": "inspect_diagram", "arguments": { "path": file, "page": "Checkout flow" } }),
+            )
+            .await,
+        );
+        assert!(p2.contains("`cart`") && p2.contains("`confirm`"), "{p2}");
     }
 }

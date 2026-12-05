@@ -596,3 +596,161 @@ fn b5_events_and_async_responsiveness() {
 
     session.shutdown(false);
 }
+
+/// Generate a complex diagram with `clusters` containers × `per_cluster` nested shapes + edges.
+fn generate_complex_diagram(clusters: usize, per_cluster: usize) -> String {
+    let total = clusters * (1 + per_cluster * 2);
+    let mut xml = String::with_capacity(total * 200);
+    xml.push_str(
+        "<mxfile host=\"drawionotator\">\n  <diagram id=\"p1\" name=\"Complex\">\n    <mxGraphModel dx=\"4000\" dy=\"4000\">\n      <root>\n        <mxCell id=\"0\" />\n        <mxCell id=\"1\" parent=\"0\" />\n",
+    );
+    for c in 0..clusters {
+        let cx = (c % 5) * 620 + 20;
+        let cy = (c / 5) * 420 + 20;
+        let _ = writeln!(
+            xml,
+            "        <mxCell id=\"cluster-{c}\" value=\"Cluster {c}\" style=\"swimlane;whiteSpace=wrap;html=1;rounded=1;startSize=28;fillColor=#dae8fc;strokeColor=#6c8ebf;\" vertex=\"1\" parent=\"1\"><mxGeometry x=\"{cx}\" y=\"{cy}\" width=\"580\" height=\"380\" as=\"geometry\" /></mxCell>"
+        );
+        for s in 0..per_cluster {
+            let sx = (s % 4) * 135 + 20;
+            let sy = (s / 4) * 80 + 40;
+            let _ = writeln!(
+                xml,
+                "        <mxCell id=\"n-{c}-{s}\" value=\"Svc {c}.{s}\" style=\"rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;\" vertex=\"1\" parent=\"cluster-{c}\"><mxGeometry x=\"{sx}\" y=\"{sy}\" width=\"120\" height=\"55\" as=\"geometry\" /></mxCell>"
+            );
+        }
+        for s in 0..per_cluster {
+            let next = (s + 1) % per_cluster;
+            let _ = writeln!(
+                xml,
+                "        <mxCell id=\"e-{c}-{s}\" value=\"rpc\" style=\"edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;\" edge=\"1\" parent=\"cluster-{c}\" source=\"n-{c}-{s}\" target=\"n-{c}-{next}\"><mxGeometry relative=\"1\" as=\"geometry\" /></mxCell>"
+            );
+        }
+    }
+    xml.push_str("      </root>\n    </mxGraphModel>\n  </diagram>\n</mxfile>\n");
+    xml
+}
+
+#[test]
+#[ignore = "performance benchmark"]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn b6_complex_large_diagram_edit_and_inspect() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // 50 clusters × (1 container + 30 vertices + 30 edges) = 3,050 cells!
+    let complex_xml = generate_complex_diagram(50, 30);
+    let raw_bytes = complex_xml.len();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("complex_3050.drawio");
+    std::fs::write(&path, &complex_xml).unwrap();
+    let path_str = path.canonicalize().unwrap().display().to_string();
+
+    let session = Session::new(0);
+    let t_open = Instant::now();
+    session.open(&path_str).unwrap();
+    eprintln!(
+        "[BENCH] B6  open 3050-cell complex diagram        elapsed={:>8.3}ms raw_xml={}KB",
+        t_open.elapsed().as_secs_f64() * 1000.0,
+        raw_bytes / 1024
+    );
+
+    // B6a: edit_diagram 12-op batch (relabel, multi-style, move, group, add_vertex, add_edge, align, delete)
+    let mut edit_samples = Vec::with_capacity(10);
+    for i in 0..10 {
+        // Restore clean 3050-cell file for each timed batch
+        std::fs::write(&path, &complex_xml).unwrap();
+        let msg = json!({
+            "jsonrpc": "2.0", "id": i, "method": "tools/call",
+            "params": {
+                "name": "edit_diagram",
+                "arguments": {
+                    "path": path_str,
+                    "ops": [
+                        { "op": "relabel", "id": "n-0-0", "label": format!("Gateway v{i}") },
+                        { "op": "style", "ids": ["n-0-1", "n-0-2", "n-0-3", "n-0-4"], "set": { "fillColor": "#fff2cc", "dashed": true } },
+                        { "op": "geometry", "ids": ["n-1-0", "n-1-1"], "dx": 15, "dy": 10 },
+                        { "op": "group", "id": format!("sub-{i}"), "ids": ["n-2-0", "n-2-1", "n-2-2"], "label": "Subgroup" },
+                        { "op": "add_vertex", "id": format!("new-{i}"), "parent": "cluster-0", "label": "Cache", "x": 420, "y": 280, "w": 110, "h": 50 },
+                        { "op": "add_edge", "source": "n-0-0", "target": format!("new-{i}"), "label": "cache" },
+                        { "op": "align", "ids": ["n-3-0", "n-3-1", "n-3-2"], "axis": "top", "distribute": "horizontal", "gap": 24 },
+                        { "op": "delete", "ids": ["cluster-49"] }
+                    ],
+                    "message": "Updated complex architecture",
+                    "resolved_ids": ["c1"]
+                }
+            }
+        });
+        let t0 = Instant::now();
+        let resp = rt.block_on(mcp::handle(&session, Some("a"), &msg)).unwrap();
+        edit_samples.push(t0.elapsed());
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+    }
+    report("B6a edit_diagram (8 complex ops / 3050)", &mut edit_samples, "");
+
+    // Restore full 3050-cell file and re-open for inspect benchmarks
+    std::fs::write(&path, &complex_xml).unwrap();
+    session.open(&path_str).unwrap();
+
+    // B6b: inspect_diagram container query on 3050 cells
+    let mut inspect_container = Vec::with_capacity(50);
+    let mut container_bytes = 0usize;
+    for i in 0..50 {
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
+            "params": { "name": "inspect_diagram", "arguments": { "path": path_str, "container": "cluster-5" } }
+        });
+        let t0 = Instant::now();
+        let resp = rt.block_on(mcp::handle(&session, Some("a"), &msg)).unwrap();
+        inspect_container.push(t0.elapsed());
+        container_bytes = resp["result"]["content"][0]["text"].as_str().unwrap().len();
+    }
+    report(
+        "B6b inspect_diagram(container / 3050)",
+        &mut inspect_container,
+        &format!(
+            "out={}B vs raw={}B ({:.1}x smaller)",
+            container_bytes,
+            raw_bytes,
+            raw_bytes as f64 / container_bytes.max(1) as f64
+        ),
+    );
+
+    // B6c: inspect_diagram neighborhood `ids` query on 3050 cells
+    let mut inspect_ids = Vec::with_capacity(50);
+    let mut ids_bytes = 0usize;
+    for i in 0..50 {
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 200 + i, "method": "tools/call",
+            "params": { "name": "inspect_diagram", "arguments": { "path": path_str, "ids": ["n-10-5", "cluster-10"] } }
+        });
+        let t0 = Instant::now();
+        let resp = rt.block_on(mcp::handle(&session, Some("a"), &msg)).unwrap();
+        inspect_ids.push(t0.elapsed());
+        ids_bytes = resp["result"]["content"][0]["text"].as_str().unwrap().len();
+    }
+    report(
+        "B6c inspect_diagram(ids / 3050)",
+        &mut inspect_ids,
+        &format!(
+            "out={}B vs raw={}B ({:.1}x smaller)",
+            ids_bytes,
+            raw_bytes,
+            raw_bytes as f64 / ids_bytes.max(1) as f64
+        ),
+    );
+
+    // B6d: inspect_diagram area query on 3050 cells
+    let mut inspect_area = Vec::with_capacity(50);
+    for i in 0..50 {
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 300 + i, "method": "tools/call",
+            "params": { "name": "inspect_diagram", "arguments": { "path": path_str, "area": [0, 0, 700, 500] } }
+        });
+        let t0 = Instant::now();
+        let resp = rt.block_on(mcp::handle(&session, Some("a"), &msg)).unwrap();
+        inspect_area.push(t0.elapsed());
+        assert_eq!(resp["result"]["isError"], false);
+    }
+    report("B6d inspect_diagram(area / 3050)", &mut inspect_area, "");
+
+    session.shutdown(false);
+}

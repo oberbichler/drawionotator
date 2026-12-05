@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::diagram::{self, Diagram};
+use crate::edit::{self, EditOp, EditOutcome, PageRef};
 use crate::events::{Emitter, name};
 use crate::feedback::{FeedbackItem, FeedbackQueue, WaitOutcome};
 
@@ -536,6 +537,41 @@ impl Document {
             self.changed();
         }
         Ok(true)
+    }
+
+    /// Apply a batch of structured edit operations atomically under the document I/O lock.
+    ///
+    /// Reads the latest file on disk first, validates the edited XML before writing,
+    /// writes atomically, updates in-memory state without re-parsing, and reloads the viewer.
+    pub fn apply_edits(&self, default_page: Option<&PageRef>, ops: &[EditOp]) -> Result<EditOutcome, String> {
+        let path = self.path().ok_or("document has no file")?;
+        let current_page = self.inner.lock().unwrap().current_page.max(1);
+        let fallback_page = PageRef::Number(current_page);
+        let page_ref = default_page.unwrap_or(&fallback_page);
+        let outcome = {
+            let _io = self.io.lock().unwrap();
+            let xml = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let outcome = edit::apply(&xml, Some(page_ref), ops)?;
+            let parsed = diagram::parse(&outcome.xml)
+                .map_err(|e| format!("edit produced invalid XML (rolled back): {e}"))?;
+            let problems = parsed.problems();
+            if !problems.is_empty() {
+                return Err(format!(
+                    "edit produced structural problems (rolled back):\n{}",
+                    problems.join("\n")
+                ));
+            }
+            write_atomic(&path, &outcome.xml).map_err(|e| format!("{}: {e}", path.display()))?;
+            self.load_parsed(outcome.xml.clone(), Some(Ok(parsed)));
+            outcome
+        };
+        let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        self.emitter.emit(
+            name::DIAGRAM_CHANGED,
+            json!({ "doc": self.id, "path": path.display().to_string(), "version": version }),
+        );
+        self.changed();
+        Ok(outcome)
     }
 
     /// Queue comments from the UI (with the cells' line numbers in the file).

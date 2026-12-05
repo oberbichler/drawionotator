@@ -24,6 +24,7 @@ and handles all interaction.
 | `session.rs`  | All open diagrams (tabs), agent names, in-flight calls and early cancels; routes tool calls by `path`             |
 | `document.rs` | One diagram: watcher with debounce, validation, last-good XML, saving user edits, feedback queue, waiters         |
 | `diagram.rs`  | Parses `.drawio` (pages, cells, labels, **line numbers**), decompresses pages, validates references, uncompresses |
+| `edit.rs`     | Copy-on-write batch XML editor (`edit_diagram`): add, relabel, style, geometry, group/ungroup, align, delete      |
 | `feedback.rs` | `FeedbackItem` / `CellRef` and `FeedbackQueue`, the hand-over between UI (producer) and agent (blocking consumer) |
 | `mcp/`        | Transport-independent MCP: version negotiation, tools, prompt, **tasks**, rendering feedback for the agent        |
 | `http.rs`     | axum router: `POST /mcp` (streamable HTTP, JSON responses), `/api/status`, `/api/open`; request guard             |

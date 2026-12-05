@@ -107,13 +107,15 @@ Make this bigger and blue
 
 ### MCP tools
 
-| Tool                | Purpose                                                                                    |
-| ------------------- | ------------------------------------------------------------------------------------------ |
-| `open_diagram`      | Open a `.drawio` file (`uncompress: true` rewrites compressed pages as editable XML)       |
-| `wait_for_feedback` | Block until the user comments; returns compact comments (+ small screenshots for areas)    |
-| `get_comments`      | Full details of delivered comments (complete styles, all cells of an area, full-res image) |
-| `reply`             | Show a message, resolve comment ids, flash `changed_cells`; reports file problems          |
-| `viewer_status`     | Validity, pages, current page, queued comments and all open diagrams                       |
+| Tool                | Purpose                                                                                             |
+| ------------------- | --------------------------------------------------------------------------------------------------- |
+| `open_diagram`      | Open a `.drawio` file (`uncompress: true` rewrites compressed pages as editable XML)                |
+| `wait_for_feedback` | Block until the user comments; returns compact comments (+ small screenshots for areas)             |
+| `get_comments`      | Full details of delivered comments (complete styles, all cells of an area, full-res image)          |
+| `edit_diagram`      | Atomic batch edits (add, relabel, style, move, group/ungroup, align, cascade delete) + inline reply |
+| `inspect_diagram`   | Compact query over pages, containers, cells, bounds and edges without reading raw XML               |
+| `reply`             | Show a message, resolve comment ids, flash `changed_cells`; reports file problems                   |
+| `viewer_status`     | Validity, pages, current page, queued comments and all open diagrams                                |
 
 Plus a `review` prompt. Clients that declare the **MCP Tasks extension** (`io.modelcontextprotocol/tasks`) get
 `wait_for_feedback` as a task (`taskSupport: "required"`): the wait runs in the background for up to 9 minutes
