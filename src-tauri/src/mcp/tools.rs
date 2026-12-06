@@ -63,7 +63,10 @@ pub fn definitions() -> Value {
             "description": "Block until the user comments in drawionotator; returns the comments (compact: page, \
                 the selected cells with id, label, line in the file, bounds and style, the comment, and a small \
                 screenshot for area comments and sketches — a sketch is drawn in red by the user and comes with the \
-                cells each stroke, arrow or rectangle points at). Handle them, call reply, then call this again until the user is done.",
+                cells each stroke, arrow or rectangle points at). Keep the entire review loop inside one turn: after \
+                open_diagram, edit_diagram, reply, or an empty timeout result, call wait_for_feedback again \
+                immediately without writing a chat reply or ending your turn (only stop when the user closes the \
+                diagram or says they are done).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -362,10 +365,11 @@ async fn open_diagram(session: &Arc<Session>, args: &Value) -> Result<Vec<Value>
         .collect::<Vec<_>>()
         .join(", ");
     Ok(vec![text(format!(
-        "Opened {} in drawionotator ({} cells; pages: {pages}).{done} Just edit the file — the viewer reloads \
-         automatically.\nNEXT: call wait_for_feedback with path \"{}\" now and keep looping (wait → edit → \
-         reply → wait) until the user says they are done. Pass this exact path to every call — the user may \
-         have several diagrams open with other agents. Do not end your turn.{}{}",
+        "Opened {} in drawionotator ({} cells; pages: {pages}).{done} Use edit_diagram (or edit the file) — \
+         the viewer reloads automatically.\nNEXT: call wait_for_feedback with path \"{}\" immediately in this \
+         turn and keep looping (wait → edit_diagram/reply → wait) without writing chat replies between rounds \
+         until the user closes the diagram or says they are done. Pass this exact path to every call. Do not \
+         end your turn.{}{}",
         opened.path.display(),
         opened.cells,
         doc.display_path(),
@@ -444,7 +448,8 @@ async fn reply(doc: &Arc<Document>, args: &Value) -> Vec<Value> {
         }
     }
     vec![text(format!(
-        "Shown to the user.{ok}{unknown} Now call wait_for_feedback (path \"{}\") again.{}{}",
+        "Shown to the user.{ok}{unknown} Immediately call wait_for_feedback (path \"{}\") again in this turn — \
+         do not write a chat reply or end your turn.{}{}",
         doc.display_path(),
         error_note(error.as_deref()),
         user_edit_note(doc.take_user_edits().as_deref())
@@ -539,7 +544,8 @@ async fn edit_diagram(doc: &Arc<Document>, args: &Value) -> Result<Vec<Value>, S
     if replied {
         let _ = write!(
             summary,
-            " Shown to the user. Now call wait_for_feedback (path \"{}\") again.",
+            " Shown to the user. Immediately call wait_for_feedback (path \"{}\") again in this turn — do not \
+             write a chat reply or end your turn.",
             doc.display_path()
         );
     }

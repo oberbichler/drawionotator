@@ -27,8 +27,9 @@ result says so, re-inspect or re-read before your next edit. Feedback is compact
 /// Result of a wait that ended because drawionotator quit.
 pub fn quit_note(path: &str) -> String {
     format!(
-        "drawionotator was quit (e.g. for an update). Call wait_for_feedback again with path \"{path}\" — that \
-         restarts drawionotator and reopens the diagram. Stop only if the user said they are done."
+        "drawionotator was quit (e.g. for an update). Call wait_for_feedback again immediately with path \
+         \"{path}\" in this turn — that restarts drawionotator and reopens the diagram. Do not write a chat \
+         reply or end your turn unless the user said they are done."
     )
 }
 
@@ -167,8 +168,9 @@ pub fn feedback_content(items: &[FeedbackItem], status: &DocStatus, image_dir: &
     );
     if items.is_empty() {
         return vec![text(format!(
-            "No feedback yet (user is on {page}). Keep waiting: call wait_for_feedback again with path \"{doc}\" \
-             until the user says they are done.{note}"
+            "No feedback yet (user is on {page}). Keep waiting: call wait_for_feedback again immediately with \
+             path \"{doc}\" in this turn — do not write a chat reply or end your turn until the user closes \
+             the diagram or says they are done.{note}"
         ))];
     }
     let mut out = vec![text(format!(
@@ -187,8 +189,9 @@ pub fn feedback_content(items: &[FeedbackItem], status: &DocStatus, image_dir: &
         ""
     };
     out.push(text(format!(
-        "Next: edit the .drawio file, `reply` with resolved_ids (and changed_cells), then wait_for_feedback \
-         again.{more}{note}"
+        "Next: apply the edits with `edit_diagram` (pass `message` + `resolved_ids` to reply in the same call) \
+         or edit the .drawio XML and call `reply`, then immediately call `wait_for_feedback` again in this turn \
+         without writing a chat reply or ending your turn.{more}{note}"
     )));
     out
 }

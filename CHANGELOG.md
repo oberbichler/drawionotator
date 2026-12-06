@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1
+
+- Instruct agents consistently across `wait_for_feedback`, `reply`, `edit_diagram`, `open_diagram` and `quit_note` to keep the review loop inside one turn without writing chat replies between rounds (prevents Copilot CLI from hitting `--max-autopilot-continues` mid-review).
+- Trim whitespace from `HOMEBREW_TAP_TOKEN` in `.github/workflows/release.yml` so secrets with a trailing newline still push cleanly to `oberbichler/homebrew-tap`.
+
 ## v0.2.0
 
 - Added `edit_diagram` MCP tool for atomic, XML-safe batch edits (`add_vertex`, `add_edge`, `relabel`, `style`, `geometry`, `connect`, `reparent`, `group`, `ungroup`, `align`, `delete` with cascade, `add_page`) with optional inline `message`/`resolved_ids` to save a roundtrip.
